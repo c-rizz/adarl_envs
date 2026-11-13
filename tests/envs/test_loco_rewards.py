@@ -20,7 +20,8 @@ from _env_builders import build_loco_env, field_index, sub_rewards
 pytestmark = [pytest.mark.mujoco, pytest.mark.slow]
 
 # disabled in loco_kyon_ppo, enabled here so the term shows up in the sub-rewards
-REWARD_WEIGHTS = {"reward_feet_ground_time_weight": 1.0}
+REWARD_WEIGHTS = {"reward_feet_ground_time_weight": 1.0, "reward_feet_step_height_weight": 1.0,
+                  "reward_feet_clearance_weight": 1.0}
 
 # the clamps LocomotionVecEnv applies to the feet durations
 MAX_AIR_TIME_SEC = 2.0
@@ -200,6 +201,37 @@ class TestFeetStepHeight:
         assert self._step_height(loco, 0.0, moving=False) == 0.0
 
 
+class TestFeetClearance:
+    """Rewards the moving feet for being at the desired clearance above where they lifted off."""
+
+    LIFTOFF_Z = 0.3 # on a step, so that the height is not the world z
+
+    def _clearance(self, loco, height_offset : float, speed : float = 1.0, in_air : bool = True, moving : bool = True) -> float:
+        env = loco.env
+        target = env._loco_conf.init_args.desired_foot_clearance
+        state = _stance_state(loco, moving=moving)
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_CONTACT, _first_foot(loco, 0.0 if in_air else 1.0, others=1.0))
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_LIFTOFF_POS_Z, _first_foot(loco, self.LIFTOFF_Z))
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_ABS_POS_Z, _first_foot(loco, self.LIFTOFF_Z + target + height_offset))
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_VEL_X, _first_foot(loco, speed))
+        return sub_rewards(env, state)["feet_clearance"]
+
+    def test_highest_at_the_desired_clearance_above_the_liftoff(self, loco):
+        assert self._clearance(loco, 0.0) > self._clearance(loco, 0.05) > self._clearance(loco, 0.15)
+        assert self._clearance(loco, 0.05) == pytest.approx(self._clearance(loco, -0.05))
+
+    def test_a_low_swinging_foot_still_earns_something(self, loco):
+        target = loco.env._loco_conf.init_args.desired_foot_clearance
+        assert self._clearance(loco, -target*0.9) > 0.0
+
+    def test_standing_still_earns_nothing(self, loco):
+        assert self._clearance(loco, 0.0, speed=0.0) == 0.0
+        assert self._clearance(loco, 0.0, in_air=False) == 0.0
+
+    def test_zero_when_not_asked_to_move(self, loco):
+        assert self._clearance(loco, 0.0, moving=False) == 0.0
+
+
 class TestSafetyTriggered:
     """Penalizes the decaying safety states, averaged over the posref and the limits safety."""
 
@@ -278,6 +310,11 @@ def test_feet_state_follows_the_contacts_over_a_rollout(loco):
         # on the ground the peak of the swing is kept only at touchdown, then it is zero
         th.testing.assert_close(cur[fi(F.PEAK_POS_Z)][touchdown], prev[fi(F.PEAK_POS_Z)][touchdown])
         assert th.all(cur[fi(F.PEAK_POS_Z)][on_ground & ~touchdown] == 0.0)
+        # the moving average of the swing peaks, for the infos, moves only at touchdown
+        a = env._loco_conf.init_args.feet_air_time_avg_alpha
+        prev_avg_peak = prev[fi(F.AVG_FEET_STEP_PEAK_Z)]
+        th.testing.assert_close(cur[fi(F.AVG_FEET_STEP_PEAK_Z)],
+                                th.where(touchdown, cur[fi(F.PEAK_POS_Z)]*(1-a) + prev_avg_peak*a, prev_avg_peak))
 
         touchdowns += int(touchdown.sum())
         liftoffs += int(liftoff.sum())

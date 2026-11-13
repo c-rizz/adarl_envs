@@ -7,12 +7,22 @@
   <xacro:arg name="xyz" default="0.6 0 0"/>
   <xacro:arg name="rgba" default="1 0 0 1"/>
   <xacro:property name="half_size" value="${$(arg size)/2}"/>
+  <!-- the inertia of a uniform box, m*(2*s^2)/12 on each axis: given explicitly, as the one MuJoCo would compute from
+       the geom, because not every loader computes inertias from geoms (adarl's aggregate_models does not) -->
+  <xacro:property name="inertia" value="${$(arg mass)*$(arg size)*$(arg size)/6}"/>
 
   <worldbody>
     <body name="$(arg name)" pos="$(arg xyz)">
+      <inertial pos="0 0 0" mass="$(arg mass)" diaginertia="${inertia} ${inertia} ${inertia}"/>
       <freejoint name="$(arg name)_joint"/>
-      <geom name="$(arg name)_geom" type="box" size="${half_size} ${half_size} ${half_size}" mass="$(arg mass)" rgba="$(arg rgba)"/>
+      <geom name="$(arg name)_geom" type="box" size="${half_size} ${half_size} ${half_size}" rgba="$(arg rgba)"/>
     </body>
   </worldbody>
+
+  <!-- kyon_options disables automatic contacts on all geoms, so the ground contact is added explicitly -->
+  <!-- <contact>
+    <pair name="$(arg name)_floor_0" geom1="$(arg name)_geom" geom2="floor_0"/>
+    <pair name="$(arg name)_floor_1" geom1="$(arg name)_geom" geom2="floor_1"/>
+  </contact> -->
 
 </mujoco>

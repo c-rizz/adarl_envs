@@ -461,6 +461,9 @@ def loco_runner_builder(seed,
                                 reward_feet_ground_time_weight = env_builder_args.pop("reward_feet_ground_time_weight"),
                                 reward_feet_on_ground_weight = env_builder_args.pop("reward_feet_on_ground_weight"),
                                 reward_feet_step_height_weight=env_builder_args.pop("reward_feet_step_height_weight"),
+                                reward_feet_clearance_weight = env_builder_args.pop("reward_feet_clearance_weight", 0.0),
+                                feet_clearance_std = env_builder_args.pop("feet_clearance_std", 0.05),
+                                feet_clearance_tanh_mult = env_builder_args.pop("feet_clearance_tanh_mult", 2.0),
                                 reward_heading_velocity_weight = env_builder_args.pop("reward_heading_velocity_weight"),
                                 reward_heading_weight = env_builder_args.pop("reward_heading_weight"),
                                 reward_health_weight = env_builder_args.pop("reward_health_weight"),
@@ -722,7 +725,14 @@ def get_kyon_args(robot_options : dict = {}):
                     }
     j_vel_phys_lim = 7.6
     j_eff_phys_lim = 185
-    j_pos_ctrl_range = 0.5
+    # half-width of the position action range around homing, in rad: one value for all the joints, or a dict
+    # from joint name prefix (e.g. "hip_roll") to half-width, with a "default" for the joints it does not match
+    j_pos_ctrl_range = robot_options.get("pos_ctrl_range", 0.5)
+    def joint_pos_ctrl_range(joint : tuple[str,str]) -> float:
+        if isinstance(j_pos_ctrl_range, dict):
+            return next((r for prefix, r in j_pos_ctrl_range.items() if prefix != "default" and joint[1].startswith(prefix)),
+                        j_pos_ctrl_range.get("default", 0.5))
+        return j_pos_ctrl_range
     j_vel_ctrl_lim = j_vel_phys_lim*0.9
     j_eff_ctrl_lim = j_eff_phys_lim*0.9
     # The ankles are driven by the wheel motor, which is weaker and faster than the leg ones
@@ -756,7 +766,7 @@ def get_kyon_args(robot_options : dict = {}):
         homing.update(ankle_homing)
         homing_ref.update(ankle_homing)
 
-    j_pos_ctrl_lims = {k:np.array([-1.0,1.0])*j_pos_ctrl_range+homing[k] for k in homing.keys()}
+    j_pos_ctrl_lims = {k:np.array([-1.0,1.0])*joint_pos_ctrl_range(k)+homing[k] for k in homing.keys()}
     j_vel_ctrl_lims = {k:(ankle_vel_ctrl_lim if k in ankle_joints else j_vel_ctrl_lim) for k in homing.keys()}
     j_eff_ctrl_lims = {k:(ankle_eff_ctrl_lim if k in ankle_joints else j_eff_ctrl_lim) for k in homing.keys()}
     descriptions = pydescriptions.resolve("kyon_urdf", "zed_description",
@@ -810,7 +820,8 @@ def get_kyon_args(robot_options : dict = {}):
                                              [[ j_pos_ctrl_lims[k][0], -j_vel_ctrl_lims[k], -j_eff_ctrl_lims[k]],
                                               [ j_pos_ctrl_lims[k][1],  j_vel_ctrl_lims[k],  j_eff_ctrl_lims[k]]]) for k,v in homing_ref.items()},
             "control_limits_center" : None, #homing_ref,
-            "enable_link_collisions" : [(fl,[('ground','ground_link'),'world']) for fl in feet_links],
+            "enable_link_collisions" : [(fl,[('ground','ground_link'),'world'])
+                                        for fl in feet_links + [('kyon', f'knee_{i}') for i in range(1,5)]],
             "feet_contact_links" : feet_links,
             "feet_bottom_links" : feet_bottom_links,
             "ctrl_joints_stiffness" :500.0,
@@ -951,7 +962,8 @@ def get_kyon_humanoid_args(robot_options : dict = {}):
             # The hands are not feet, but they must still collide with the ground
             "feet_contact_links" : feet_links,
             "feet_bottom_links" : feet_bottom_links,
-            "enable_link_collisions" : [(l,[('ground','ground_link'),'world']) for l in feet_links+hand_links],
+            "enable_link_collisions" : [(l,[('ground','ground_link'),'world'])
+                                        for l in feet_links+hand_links+[('kyon', f'knee_{i}') for i in range(1,5)]],
             # The hands touch the ground as much as the feet do, so they get randomized friction too
             "randomized_friction_links" : feet_links + hand_links + [('ground','ground_link')],
             "goal_height_minmax" : [height, height],

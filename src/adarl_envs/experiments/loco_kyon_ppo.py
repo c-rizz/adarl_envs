@@ -58,7 +58,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "control_mode" : "position_delta" if args["position_delta"] else "position",
         # rad per step: 0.12 at 20/1024s is ~6.1 rad/s, under the 0.9*7.6 rad/s safe velocity of the kyon legs
         "control_mode_position_delta_max" : {"default": 0.12},
-        "desired_foot_clearance" : 0.1,
+        "desired_foot_clearance" : 0.2, # target of the feet clearance reward, and of the step height one
         "enable_limits_safety" : True,
         "enable_posref_safety" : True,
         "enable_reference_filter" : True,
@@ -134,7 +134,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_feet_air_time_weight" :             10.0,
         "reward_feet_ground_time_weight" :          eps,
         "reward_feet_on_ground_weight" :            0.5,
-        "reward_feet_step_height_weight" :          2.0,
+        "reward_feet_step_height_weight" :          0.0, # replaced by the feet clearance reward (it was 2.0)
+        "reward_feet_clearance_weight" :            0.5,
         "reward_heading_velocity_weight" :          eps,
         "reward_heading_weight" :                   eps,
         "reward_health_weight" :                    0.0,
@@ -171,7 +172,10 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "robot_model" : args["robot"],
         "robot_options" : {
             "enable_arms" : args["arms"],
-            "feet" : humanoid_feet
+            "feet" : humanoid_feet,
+            # rad around homing: the steps need more leg excursion, but the hip roll joint limit is at 0.65 rad
+            # (kyon only, the humanoid has its own)
+            "pos_ctrl_range" : {"default" : 1.0, "hip_roll" : 0.5} if world == "pyramids" else 0.5,
         },
         "safety_cooldown_halflife_sec" : 1.0,
         "saturate_jimp_posref_limits" : False,
@@ -329,7 +333,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                         gae_lambda=0.95,
                                                         max_grad_norm=1.0,
                                                         init_actor_logstd=-1.0,
-                                                        actor_observation_filter=["base.vec"], #, "base.reward_weights"],
+                                                        actor_observation_filter=["base.vec"]+heightmap_obs, #, "base.reward_weights"],
                                                         critic_observation_filter=["privileged.vec", "base.reward_weights"]+heightmap_obs,
                                                         reference_init_args = {   "env_builder_args" : env_builder_args},
                                                         ),
@@ -364,7 +368,7 @@ if __name__ == "__main__":
     ap.add_argument("--arms", default=False, action='store_true', help="Enable arms")
     ap.add_argument("--feet", default=False, action='store_true', help="Stand the humanoid on the flat feet instead of the contact-sphere legs (kyon_humanoid only)")
     ap.add_argument("--position_delta", default=False, action='store_true', help="Actions are joint position deltas from the last reference, as in solve_grasp_env")
-    ap.add_argument("--heightmap", default=False, action='store_true', help="Give the critic a map of the terrain around the robot")
+    ap.add_argument("--heightmap", default=False, action='store_true', help="Give the actor and the critic a map of the terrain around the robot")
     ap.add_argument("--no-wandb", default=False, action='store_true', help="Disable Weight&Biases")
 
     ap.set_defaults(feature=True)

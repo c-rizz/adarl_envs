@@ -34,6 +34,7 @@
   <arg name="scene_camera_pitch" default="0.785"/>
   <arg name="scene_camera_yaw" default="0.0"/>
   <arg name="world" default=""/>
+  <arg name="extra_xml_cmd" default=""/>
 
 
   <set_parameter name="use_sim_time" value="false"/>
@@ -60,7 +61,7 @@
       <arg name="hesai_jt128" value="$(var hesai_jt128)"/>
       <arg name="camera_front_up" value="$(var camera_front_up)"/>
       <arg name="camera_front_down" value="$(var camera_front_down)"/>
-      <arg name="extra_xml_cmd" value="xacro $(dirname)/../models/cube.mjcf.xacro"/>
+      <arg name="extra_xml_cmd" value="$(var extra_xml_cmd)"/>
       <arg name="world" value="$(var world)"/>
     </include>
 

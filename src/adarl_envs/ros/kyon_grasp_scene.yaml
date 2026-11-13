@@ -1,0 +1,34 @@
+# The grasping scene for xbot2_mujoco, assembled by adarl's aggregate_models (adarl.adapters.mjcf_export) as the
+# grasping env assembles it, with its joint parameters and solver options. Used by launch_kyon_grasp_mujoco_mjcf.sh.
+#
+# The robot is the one of kyon_mujoco_world.launch's urdf_command with that launcher's arguments (arms, legs,
+# camera_front_down), so that its joints are the ones of the URDF that xbot2 is given. It keeps its own names
+# (prefix: false), as xbot2 matches joints by name; the cube too, as the cube.mjcf.xacro that the old launcher merged.
+# The floor and the lights come from the world xml of the launcher, so no ground is added here, and no collisions
+# are set, as they would also filter the contacts with that floor.
+#
+# xbot2_mujoco merges kyon_mujoco.xml.xacro on top (actuators, IMU, q_init, options): its <option> replaces the solver
+# options set here, while the joint armature, damping and frictionloss set here stay, as they are written on each joint.
+
+pydescriptions:
+  packages: [kyon_urdf, zed_description]
+models:
+  - name: kyon
+    file: pydescriptions://kyon_urdf/urdf/kyon_robot.urdf.xacro
+    kwargs: {floating_joint: "true", upper_body: "true", legs: "true", sensors: "false", payload: "false",
+             varta: "true", dagana: "false", feet: "true", wheels: "false", steering_wheels: "false",
+             ft_sensors: "true", velodyne: "false", camera_front_up: "false", camera_front_down: "true"}
+    prefix: false
+  - name: cube
+    file: pkg:adarl_envs/models/cube.mjcf.xacro
+    prefix: false
+
+options:                              # as grasp_builder's kyon args and MjxAdapter construction
+  add_ground: false
+  add_sky: false
+  opt_preset: faster
+  revolute_dof_armature_override: 0.234
+  revolute_dof_damping_override: 1.7
+  revolute_dof_frictionloss_override: 4.68
+  safe_revolute_dof_armature: 0.1
+  render_znear: 0.1

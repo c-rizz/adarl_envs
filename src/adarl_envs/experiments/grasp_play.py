@@ -153,7 +153,7 @@ def grasp_builder_and_args():
     if mode == "pybullet":
         env_device = th.device("cpu", 0)
     elif mode == "mujoco":
-        env_device = th.device("cpu", 0)
+        env_device = th.device("cpu") # with "cpu:0" the compiled step meets "cpu" tensors, and torch.compile tells them apart
     elif mode == "mjx":
         env_device = th.device("cuda", 0)
     elif mode == "xbot-zmq":
@@ -166,7 +166,8 @@ def grasp_builder_and_args():
     record = args["record"] or args["verbose_recording"]
     skip_optionals = not args["verbose_recording"]
 
-    obs_cam = True
+    obs_cam = not args["no_obs_cam"]
+
 
     r = 0.0  # randomization strength
     n = 0.0  # noise strength
@@ -189,8 +190,10 @@ def grasp_builder_and_args():
         "reward_safety_weight" : 0.0,
         "target_object_link" : ("cube","cube"),
         "observe_camera" : obs_cam,
-        "observe_object_pose" : False,
+        "observe_object_pose" : not obs_cam,
         "observe_initial_object_pose" : False,
+        # On the robot the object pose is not known: without the camera the policy observes the placeholder
+        "allow_object_pose_placeholder" : True,
         "noise_action_delay_mustd_std" : (0.008, 0.005*n, 0.0025*n),
         "noise_action_mustd" : (0.0, 0.0),
         "observe_actor_safety_state" : False,
@@ -272,7 +275,7 @@ def grasp_builder_and_args():
         # "mjx_geom_overrides" : {
         #     "cube" : {"friction" : [2.0,0.001,0.0005]}
         # },
-        "mjx_opt_preset" : "faster",
+        "mjx_opt_preset" : "slow",
         "mjx_opt_override" : {"impratio" : 1.0,
                             #   "ccd_iterations" : 50
                               },
@@ -652,8 +655,10 @@ def play(seed, folderName, run_id, args,
             gamepad.close()
     rewards = np.array(rewards)
     durations = np.array(durations)
-    ggLog.info(f"Avg reward = {rewards.mean()}, {rewards.std()} std")
-    ggLog.info(f"Avg durations = {durations.mean()}, {durations.std()} std")
+    results = f"Collected {len(rewards)} episodes\n" + \
+              f"Avg reward = {rewards.mean()} +- {rewards.std()} std\n" + \
+              f"Avg durations = {durations.mean()} +- {durations.std()} std\n"
+    ggLog.info(results)
     env.close()
 
 if __name__ == "__main__":
@@ -689,6 +694,7 @@ if __name__ == "__main__":
     ap.add_argument("--camzmq-max-frame-age", default=0.25, type=float, help="If in xbot-zmq mode, refuse camera frames older than this many seconds")
     ap.add_argument("--ignore-camera-fov-mismatch", default=False, action='store_true', help="If in xbot-zmq mode, only warn when the camera's field of view differs from the simulated one")
     ap.add_argument("--gamepad-addr", default="tcp://localhost:5666", type=str, help="joyzmq gamepad publisher address to connect to for interactive goal control")
+    ap.add_argument("--no-obs-cam", default=False, action='store_true', help="Do not use observation camera")
 
     ap.set_defaults(feature=True)
     args = vars(ap.parse_args())

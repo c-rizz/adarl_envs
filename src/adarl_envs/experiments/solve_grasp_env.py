@@ -36,7 +36,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     else:
         raise RuntimeError(f"Unknown mode '{mode}'")
 
-    obs_cam = args["obs_cam"]
+    obs_cam = not args["no_obs_cam"]
     use_depth_cam = True
     use_gray_cam = True
     # Grayscale is used anyway when depth is off (mirrors GraspVecEnv._camera_modalities). Each
@@ -180,7 +180,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         # "mjx_geom_overrides" : {
         #     "cube" : {"friction" : [2.0,0.001,0.0005]}
         # },
-        "mjx_opt_preset" : "slow",
+        "mjx_opt_preset" : "mujoco_default",
         # Overflow warnings not to print, as a bitwise or of mujoco_warp's OverflowType values, e.g. ITERATIONS
         # is 1<<9 and LS_ITERATIONS 1<<10. Do not import it here: mujoco must load after adarl sets MUJOCO_GL
         "mjx_warp_disabled_overflow_warnings" : 0,
@@ -649,7 +649,7 @@ if __name__ == "__main__":
     ap.add_argument("--mode", default="mjx", type=str, help="Simulator to use ('mjx'/'pybullet')")
     ap.add_argument("--robot", default="kyon", type=str, help="Robot to be used ('centauro'/'franka')")
     ap.add_argument("--no-wandb", default=False, action='store_true', help="Disable Weight&Biases")
-    ap.add_argument("--obs-cam", default=False, action='store_true', help="Use observation camera")
+    ap.add_argument("--no-obs-cam", default=False, action='store_true', help="Do not use observation camera")
 
     ap.set_defaults(feature=True)
     args = vars(ap.parse_args())

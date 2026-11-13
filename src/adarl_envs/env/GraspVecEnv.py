@@ -95,6 +95,10 @@ class GrapVecEnvInitArgs():
     """Observe a grayscale camera image. Grayscale is used anyway when use_depth_cam is not set;
     setting both stacks grayscale and depth as two separate image observations."""
     observe_initial_object_pose : bool = False
+    allow_object_pose_placeholder : bool = False
+    """Let observe_object_pose and observe_initial_object_pose stay on with an adapter that cannot report
+    the object pose (a real robot): the observation then carries the placeholder pose, the middle of the
+    manipulation area. Off, such a configuration raises."""
     obs_camera_model : str | None = None
     """Which real camera the observation camera stands for, as a name known to adarl.utils.depth_sim
     (e.g. "zedxmini4mm"). It sets the rendered field of view, and the sensor the stereo degradation
@@ -291,10 +295,13 @@ class GraspVecEnv(RobotVecEnv):
                                    "camera_pos_m","camera_rot_deg")
     """The visual randomizations that change what gets rendered, the others alter the rendered image."""
 
-    OBJECT_POSE_PLACEHOLDER = (0.0, 0.0, 0.0,   0.0, 0.0, 0.0, 1.0)
-    """Stand-in object pose for adapters that cannot report one: on a real robot the object is not
-    part of the model, so there is nothing to read. It exists only to keep the state tensors shaped
-    as they are; _has_object_state keeps it out of the observation and out of every reward."""
+    CAMERA_ONLY_ARGS = ("obs_camera_fps", "obs_camera_latency_mean_sec", "obs_camera_latency_std_sec",
+                        "privileged_unaltered_depth", "privileged_unaltered_camera", "blind_episodes_ratio",
+                        "randomized_ground_tint", "randomized_object_color", "randomized_light_tilt_deg",
+                        "randomized_light_intensity", "randomized_light_ambient", "randomized_camera_pos_m",
+                        "randomized_camera_rot_deg", "image_brightness", "image_contrast", "image_gamma",
+                        "image_noise_std", "randomized_depth_scale")
+    """The GrapVecEnvInitArgs fields that only act on the camera images, ignored without observe_camera."""
 
     @property
     def _has_object_state(self) -> bool:
@@ -396,6 +403,16 @@ class GraspVecEnv(RobotVecEnv):
 
 
     def __init__(self,  grasp_init_args : GrapVecEnvInitArgs):
+        if not grasp_init_args.observe_camera:
+            # Without images these have nothing to act on: back to their defaults, so that the same
+            # arguments work with and without the camera.
+            camera_only_defaults = {f.name: f.default for f in dataclasses.fields(GrapVecEnvInitArgs)
+                                    if f.name in self.CAMERA_ONLY_ARGS}
+            ignored = {k: v for k, v in camera_only_defaults.items() if getattr(grasp_init_args, k) != v}
+            if ignored:
+                ggLog.warn(f"observe_camera is off, ignoring the camera-only arguments "
+                           f"{', '.join(f'{k}={getattr(grasp_init_args, k)}' for k in ignored)}")
+                grasp_init_args = dataclasses.replace(grasp_init_args, **ignored)
         robot_init_args = grasp_init_args.robot_init_args
         adapter = robot_init_args.adapter
         num_envs = adapter.vec_size()
@@ -414,6 +431,11 @@ class GraspVecEnv(RobotVecEnv):
         self._cube_base_size = 0.04
         manipulation_area_minmax_xy = [[ 0.45,  -0.15],
                                         [ 0.65,   0.15]]
+
+        self._obj_pose_placeholder = ((manipulation_area_minmax_xy[0][0]+manipulation_area_minmax_xy[1][0])/2,
+                                   (manipulation_area_minmax_xy[0][1]+manipulation_area_minmax_xy[1][1])/2,
+                                   0.0,   
+                                   0.0, 0.0, 0.0, 1.0)
 
         num_gripper_links = len(grasp_init_args.manipulator_tip_links)
         if grasp_init_args.gripper_link_transforms is None:
@@ -438,11 +460,9 @@ class GraspVecEnv(RobotVecEnv):
                 raise ValueError(f"obs_camera_latency_mean_sec={grasp_init_args.obs_camera_latency_mean_sec} and "
                                  f"obs_camera_latency_std_sec={grasp_init_args.obs_camera_latency_std_sec} need "
                                  f"obs_camera_fps: without a frame rate the camera has no frames to delay")
-        elif (not grasp_init_args.observe_camera or grasp_init_args.obs_camera_fps <= 0
-              or grasp_init_args.obs_camera_latency_std_sec < 0):
-            raise ValueError(f"obs_camera_fps needs observe_camera, a positive frame rate and a non-negative "
-                             f"obs_camera_latency_std_sec, got observe_camera={grasp_init_args.observe_camera}, "
-                             f"obs_camera_fps={grasp_init_args.obs_camera_fps}, "
+        elif grasp_init_args.obs_camera_fps <= 0 or grasp_init_args.obs_camera_latency_std_sec < 0:
+            raise ValueError(f"obs_camera_fps needs a positive frame rate and a non-negative "
+                             f"obs_camera_latency_std_sec, got obs_camera_fps={grasp_init_args.obs_camera_fps}, "
                              f"obs_camera_latency_std_sec={grasp_init_args.obs_camera_latency_std_sec}")
         depth_stereo_sim = None
         if grasp_init_args.stereo_degradation_ratio > 0:
@@ -543,9 +563,6 @@ class GraspVecEnv(RobotVecEnv):
             else:
                 self._fixed_reward = self._thones((num_envs, 1))
 
-        if grasp_init_args.blind_episodes_ratio > 0 and not grasp_init_args.observe_camera:
-            raise ValueError(f"blind_episodes_ratio={grasp_init_args.blind_episodes_ratio} needs observe_camera: "
-                             f"there are no images to black out.")
         self._grasping_episode_config = GraspVecEnv.EpisodeGraspingConfiguration(
                                                         initial_object_pose = self._thzeros((num_envs, 7)),
                                                         goal_object_pose = self._thzeros((num_envs, 7)),
@@ -752,11 +769,13 @@ class GraspVecEnv(RobotVecEnv):
         super()._build_state_helper(adapter)
         if not self._has_object_state:
             init_args = self._grasping_conf.grasping_init_args
-            if init_args.observe_object_pose or init_args.observe_initial_object_pose:
+            if ((init_args.observe_object_pose or init_args.observe_initial_object_pose)
+                    and not init_args.allow_object_pose_placeholder):
                 raise ValueError(f"observe_object_pose={init_args.observe_object_pose} and "
                                  f"observe_initial_object_pose={init_args.observe_initial_object_pose}, but "
                                  f"{type(self._adapter).__name__} cannot report the object pose, so the "
-                                 f"observation would carry OBJECT_POSE_PLACEHOLDER. Turn them off.")
+                                 f"observation would carry the placeholder pose. Turn them off, or set "
+                                 f"allow_object_pose_placeholder.")
             ggLog.warn("No object state available from this adapter: the object pose is a placeholder, its "
                        "velocity is zero, and every object-derived reward is zeroed. The privileged "
                        "observation group carries the placeholder and must not be used here.")
@@ -1002,8 +1021,6 @@ class GraspVecEnv(RobotVecEnv):
         for name, (distribution, axes) in components.items():
             if distribution is None or distr_is_constant(distribution) or not self._has_object_state:
                 continue
-            if not args.observe_camera:
-                raise ValueError(f"The {name} randomization needs observe_camera: there are no images to alter.")
             if name == "depth_scale" and not args.use_depth_cam:
                 raise ValueError(f"The {name} randomization needs use_depth_cam: there is no depth image to alter.")
             low, high = (th.broadcast_to(th.as_tensor(v, device=self._th_device, dtype=th.float32), (len(axes),))
@@ -1177,7 +1194,7 @@ class GraspVecEnv(RobotVecEnv):
             # No simulation: the gripper comes from forward kinematics, the object does not exist,
             # and link velocities are not measured (as in LocomotionVecEnv's feet fallback).
             current_gripper_poses = self._gripper_poses_from_fk(super_adapter_data)
-            current_object_pose = self._thtens(self.OBJECT_POSE_PLACEHOLDER).unsqueeze(0).expand(self.num_envs,7)
+            current_object_pose = self._thtens(self._obj_pose_placeholder).unsqueeze(0).expand(self.num_envs,7)
             current_object_linvel_angvel = self._thzeros((self.num_envs, 6))
             current_gripper_linvel_angvel = self._thzeros((self.num_envs, num_gripper_links, 6))
             current_feetbottom_linvel_angvel = self._thzeros((self.num_envs, num_feet, 6))

@@ -109,6 +109,15 @@ class LocomotionVecEnvInitArgs():
     """ Max speed at which the goal height can change, in m/s. Used to prevent too sudden changes."""
     max_height_speed_goal : float = 1.0
     """ Maximum goal speed for the speed-based height reward."""
+    reward_feet_clearance_weight : float = 0.0
+    """Weight of the feet clearance reward, a dense variant of the step height one, after Isaac Lab's
+    foot_clearance_reward: while the robot is asked to move, each foot in the air earns
+    tanh(feet_clearance_tanh_mult*horizontal speed)*exp(-(height above its liftoff - desired_foot_clearance)^2/std),
+    averaged over the feet. Feet on the ground or still earn nothing."""
+    feet_clearance_std : float = 0.05
+    """Width of the feet clearance kernel, on the squared height error (m^2)."""
+    feet_clearance_tanh_mult : float = 2.0
+    """Multiplier of the horizontal foot speed (m/s) in the tanh that scales each foot's clearance reward."""
     feet_air_time_avg_alpha = 0.8
     """ Exponential smoothing factor (for 1 second) used to compute the average step duration of each foot for the feet_air_time_uniformity reward."""
     split_rewards : bool = False
@@ -150,6 +159,7 @@ class LocomotionVecEnv(RobotVecEnv):
         reward_weight_contacts : th.Tensor
         reward_weight_joint_energy : th.Tensor
         reward_weight_feet_step_height : th.Tensor
+        reward_weight_feet_clearance : th.Tensor
         reward_weight_health : th.Tensor
         reward_weight_height_velocity : th.Tensor
         reward_weight_height_position : th.Tensor
@@ -243,6 +253,7 @@ class LocomotionVecEnv(RobotVecEnv):
         feet_ground_time : th.Tensor
         feet_on_ground : th.Tensor
         feet_step_height : th.Tensor
+        feet_clearance : th.Tensor
         heading : th.Tensor
         heading_velocity : th.Tensor
         health : th.Tensor
@@ -310,6 +321,7 @@ class LocomotionVecEnv(RobotVecEnv):
                                                 "FEET_GROUND_TIME",
                                                 "FEET_ON_GROUND",
                                                 "FEET_STEP_HEIGHT",
+                                                "FEET_CLEARANCE",
                                                 "HEADING",
                                                 "HEADING_VELOCITY",
                                                 "HEALTH",
@@ -353,7 +365,8 @@ class LocomotionVecEnv(RobotVecEnv):
                                                 "FEET_ABS_POS_Z",
                                                 "PEAK_POS_Z", # height of the last swing, from where the foot lifted off
                                                 "FEET_LIFTOFF_POS_Z",
-                                                "AVG_FEET_STEP_DURATIONS"
+                                                "AVG_FEET_STEP_DURATIONS",
+                                                "AVG_FEET_STEP_PEAK_Z" # moving average of PEAK_POS_Z at touchdown, unobserved, for the infos
                                                 ], start=0)
 
     def __init__(self,  init_args : LocomotionVecEnvInitArgs):
@@ -378,6 +391,7 @@ class LocomotionVecEnv(RobotVecEnv):
                         reward_weight_feet_ground_time =        self._thtens(init_args.reward_feet_ground_time_weight),
                         reward_weight_feet_on_ground =          self._thtens(init_args.reward_feet_on_ground_weight),
                         reward_weight_feet_step_height =        self._thtens(init_args.reward_feet_step_height_weight),
+                        reward_weight_feet_clearance =          self._thtens(init_args.reward_feet_clearance_weight),
                         reward_weight_heading =                 self._thtens(init_args.reward_heading_weight),
                         reward_weight_heading_velocity =        self._thtens(init_args.reward_heading_velocity_weight),
                         reward_weight_health =                  self._thtens(init_args.reward_health_weight),
@@ -457,6 +471,7 @@ class LocomotionVecEnv(RobotVecEnv):
             feet_ground_time =      self._thtens([float("-inf"), float("+inf")]),
             feet_on_ground =        self._thtens([float("-inf"), float("+inf")]),
             feet_step_height =      self._thtens([float("-inf"), float("+inf")]),
+            feet_clearance =        self._thtens([0,             1            ]),
             heading =               self._thtens([0,             float("+inf")]),
             heading_velocity =      self._thtens([0,             float("+inf")]),
             health =                self._thtens([0,             float("+inf")]),
@@ -709,6 +724,7 @@ class LocomotionVecEnv(RobotVecEnv):
                                                         self.FEET_FIELDS.FEET_AIR_DURATIONS     : th.as_tensor([[0.0],[2.0]]).expand(2,feet_num),
                                                         self.FEET_FIELDS.FEET_GROUND_DURATIONS  : th.as_tensor([[0.0],[0.5]]).expand(2,feet_num),
                                                         self.FEET_FIELDS.AVG_FEET_STEP_DURATIONS : th.as_tensor([[0.0],[2.0]]).expand(2,feet_num),
+                                                        self.FEET_FIELDS.AVG_FEET_STEP_PEAK_Z : th.as_tensor([[-0.01],[0.3]]).expand(2,feet_num),
                                                         self.FEET_FIELDS.FEET_VEL_X : th.as_tensor([[-3.0],[3.0]]).expand(2,feet_num),
                                                         self.FEET_FIELDS.FEET_VEL_Y : th.as_tensor([[-3.0],[3.0]]).expand(2,feet_num),
                                                         self.FEET_FIELDS.FEET_REL_POS_X : th.as_tensor([[-1.0],[1.0]]).expand(2,feet_num),
@@ -1015,6 +1031,7 @@ class LocomotionVecEnv(RobotVecEnv):
             self.REWARD_WEIGHTS_FIELDS.FEET_GROUND_TIME       : self._loco_conf.reward_weight_feet_ground_time.expand(nenvs,1),
             self.REWARD_WEIGHTS_FIELDS.FEET_ON_GROUND         : self._loco_conf.reward_weight_feet_on_ground.expand(nenvs,1),
             self.REWARD_WEIGHTS_FIELDS.FEET_STEP_HEIGHT       : self._loco_conf.reward_weight_feet_step_height.expand(nenvs,1),
+            self.REWARD_WEIGHTS_FIELDS.FEET_CLEARANCE         : self._loco_conf.reward_weight_feet_clearance.expand(nenvs,1),
             self.REWARD_WEIGHTS_FIELDS.HEADING                : self._loco_conf.reward_weight_heading.expand(nenvs,1),
             self.REWARD_WEIGHTS_FIELDS.HEADING_VELOCITY       : self._loco_conf.reward_weight_heading_velocity.expand(nenvs,1),
             self.REWARD_WEIGHTS_FIELDS.HEALTH                 : self._loco_conf.reward_weight_health.expand(nenvs,1),
@@ -1081,6 +1098,7 @@ class LocomotionVecEnv(RobotVecEnv):
             prev_feet_air_durations_vec_foot_t = prev_feet_state[:,self.FEET_FIELDS.FEET_AIR_DURATIONS]
             prev_feet_ground_durations_vec_foot_t = prev_feet_state[:,self.FEET_FIELDS.FEET_GROUND_DURATIONS]
             prev_avg_feet_step_durations = prev_feet_state[:,self.FEET_FIELDS.AVG_FEET_STEP_DURATIONS]
+            prev_avg_feet_step_peak_z = prev_feet_state[:,self.FEET_FIELDS.AVG_FEET_STEP_PEAK_Z]
             prev_peak_z = prev_feet_state[:,self.FEET_FIELDS.PEAK_POS_Z]
             prev_liftoff_z = prev_feet_state[:,self.FEET_FIELDS.FEET_LIFTOFF_POS_Z]
             feet_z = feet_abs_pos_vec_foot_xyz[:,:,2]
@@ -1099,6 +1117,9 @@ class LocomotionVecEnv(RobotVecEnv):
             prev_avg_feet_step_durations          = th.where(condition=eps_resetting_ext,
                                                             input=self._thzeros(nenv_nfeet),
                                                             other=prev_avg_feet_step_durations)
+            prev_avg_feet_step_peak_z             = th.where(condition=eps_resetting_ext,
+                                                            input=self._thzeros(nenv_nfeet),
+                                                            other=prev_avg_feet_step_peak_z)
             prev_peak_z                           = th.where(condition=eps_resetting_ext,
                                                             input=self._thzeros(nenv_nfeet),
                                                             other=prev_peak_z)
@@ -1156,7 +1177,12 @@ class LocomotionVecEnv(RobotVecEnv):
                                     other = th.where(condition=just_touching_down.expand(nenv_nfeet),
                                                      input = peak_feet_z,
                                                      other = self._thtens(0.0)))
+            # at touchdown peak_feet_z is the peak of the swing just completed
+            new_avg_feet_step_peak_z = th.where(condition=just_touching_down.expand(nenv_nfeet),
+                                                input = peak_feet_z*(1-a) + prev_avg_feet_step_peak_z*a,
+                                                other = prev_avg_feet_step_peak_z)
         else:
+            new_avg_feet_step_peak_z = self._thtens([0.0]).expand(nenv_nfeet)
             liftoff_feet_z = self._thtens([0.0]).expand(nenv_nfeet)
             new_feet_contact = self._thtens([0.0]).expand(nenv_nfeet)
             new_feet_air_durations_vec_foot_t = self._thtens([0.0]).expand(nenv_nfeet)
@@ -1167,6 +1193,7 @@ class LocomotionVecEnv(RobotVecEnv):
                             self.FEET_FIELDS.FEET_AIR_DURATIONS : new_feet_air_durations_vec_foot_t,
                             self.FEET_FIELDS.FEET_GROUND_DURATIONS : new_feet_ground_durations_vec_foot_t,
                             self.FEET_FIELDS.AVG_FEET_STEP_DURATIONS : new_avg_feet_step_durations,
+                            self.FEET_FIELDS.AVG_FEET_STEP_PEAK_Z : new_avg_feet_step_peak_z,
                             self.FEET_FIELDS.FEET_VEL_X : feet_linvels_vec_foot_xyz[:,:,0],
                             self.FEET_FIELDS.FEET_VEL_Y : feet_linvels_vec_foot_xyz[:,:,1],
                             self.FEET_FIELDS.FEET_REL_POS_X : feet_rel_pos_vec_foot_xyz[:,:,0],
@@ -1452,7 +1479,7 @@ class LocomotionVecEnv(RobotVecEnv):
         # Pitch and Roll of the pelvis
         reward_pitchnroll = bell_reward(current_state_locom_vec[:,self.LOCOMOTION_FIELDS.SMOOTHED_PITCHNROLL_ERROR],
                                         zero_rew_dist=self._loco_conf.init_args.pitchnroll_reward_settle_point)
-        reward_pitchnroll = 1+penalty_reward(current_state_locom_vec[:,self.LOCOMOTION_FIELDS.SMOOTHED_PITCHNROLL_ERROR]*4, max_rew=1, exponent=2.0)
+        # reward_pitchnroll = 1+penalty_reward(current_state_locom_vec[:,self.LOCOMOTION_FIELDS.SMOOTHED_PITCHNROLL_ERROR]*4, max_rew=1, exponent=2.0)
         reward_pitchnroll_velocity = self._pitchnroll_velocity_penalty_reward(state)
 
         # ---- Heading ----
@@ -1549,6 +1576,19 @@ class LocomotionVecEnv(RobotVecEnv):
         feet_rews = did_good_step*(1 - (peak_error/max_error)**2) # reward is 1 for perfect height, and goes down to 0 as the error approaches max_error, and is 0 for errors larger than max_error
         reward_feet_step_height = th.mean(feet_rews, dim=1)
 
+        # ---------------- FEET CLEARANCE REWARD ----------------
+        # Dense variant of the step height reward, after Isaac Lab's foot_clearance_reward, but paid per
+        # swinging foot: each foot in the air earns a kernel of its error from the desired clearance, scaled
+        # by how fast it moves horizontally. Unlike Isaac's exp(-sum of the weighted errors), which is at its
+        # maximum when no foot moves, here standing still earns nothing, and lifting a foot earns something
+        # at once. The height is measured from where the foot lifted off, so it does not depend on the terrain.
+        # Only while the robot is asked to move, as the step height reward.
+        feet_height = feet_state[:,self.FEET_FIELDS.FEET_ABS_POS_Z] - feet_state[:,self.FEET_FIELDS.FEET_LIFTOFF_POS_Z]
+        feet_clearance_error = (feet_height - self._loco_conf.init_args.desired_foot_clearance)**2
+        feet_moving = th.tanh(self._loco_conf.init_args.feet_clearance_tanh_mult*feet_linvels) # horizontal speeds, from the slip reward
+        feet_clearance_rews = th.logical_not(feet_touching_ground)*feet_moving*th.exp(-feet_clearance_error/self._loco_conf.init_args.feet_clearance_std)
+        reward_feet_clearance = th.mean(feet_clearance_rews, dim=1)*should_be_moving.view((self.num_envs,))
+
 
         # ---------------- CONTACT REWARD ----------------
         # This reward tries to encourage smooth and gentle contacts, by penalizing high impulses
@@ -1572,6 +1612,7 @@ class LocomotionVecEnv(RobotVecEnv):
             feet_ground_time = reward_feet_ground_time,
             feet_on_ground = reward_feet_on_ground,
             feet_step_height = reward_feet_step_height,
+            feet_clearance = reward_feet_clearance,
             heading = reward_heading_position,
             heading_velocity = reward_heading_velocity,
             health = th.ones((current_state_locom_vec.size()[0],), device=current_state_locom_vec.device),
@@ -1750,6 +1791,10 @@ class LocomotionVecEnv(RobotVecEnv):
         i["body_abs_linspeed"] = abs_linvel.norm(dim=1)
         i["avg_air_duration"] = avg_air_duration
         i["avg_air_duration_tot"] = avg_air_duration.mean(dim=1)
+        avg_step_peak_z_idx = self._state_helper.sub_helpers[self.STATE_FEET].field_idx(self.FEET_FIELDS.AVG_FEET_STEP_PEAK_Z) #type: ignore
+        avg_step_peak_z = th.mean(state[self.STATE_FEET][:,0,avg_step_peak_z_idx,:], dim=1) # vec_size*fields*nfeet -> vec_size*nfeet
+        i["avg_step_peak_z"] = avg_step_peak_z
+        i["avg_step_peak_z_tot"] = avg_step_peak_z.mean(dim=1)
         i["smoothed_is_jumping"] = smoothed_is_jumping
         i["smoothed_num_feet_on_ground"] = smoothed_num_feet_on_ground
         i["smoothed_height_error"] = smoothed_height_error

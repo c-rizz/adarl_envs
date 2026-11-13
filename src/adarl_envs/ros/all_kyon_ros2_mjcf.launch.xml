@@ -1,0 +1,56 @@
+<launch>
+  <!-- The mujoco part of all_kyon_ros2.launch.xml, with the model given as whole MJCF instead of being converted from
+       the URDF, as a file (mjcf) or as a command that prints it (mjcf_cmd, e.g. adarl's mjcf_export): see
+       kyon_mujoco_world_mjcf.launch. -->
+
+  <let name="xbot_cfg_dir" value="$(dirname)"/>
+
+  <arg name="mjcf" default=""/>
+  <arg name="mjcf_cmd" default=""/>
+  <arg name="world" default=""/>
+  <arg name="extra_xml_cmd" default=""/>
+
+  <!-- as the robot in the mjcf was built: they choose the URDF, SRDF and kyon_mujoco.xml.xacro given to xbot2_mujoco -->
+  <arg name="arms" default="false"/>
+  <arg name="legs" default="true"/>
+  <arg name="payload" default="false"/>
+  <arg name="wheels" default="false"/>
+  <arg name="velodyne" default="false"/>
+  <arg name="sensors" default="false"/>
+  <arg name="dagana" default="false"/>
+  <arg name="feet" default="true"/>
+  <arg name="steering_wheels" default="false"/>
+  <arg name="varta" default="true"/>
+  <arg name="ft_sensors" default="true"/>
+  <arg name="camera_front_up" default="false"/>
+  <arg name="camera_front_down" default="false"/>
+
+  <set_parameter name="use_sim_time" value="false"/>
+
+  <!-- The executables below run through a shell; `exec` makes the shell replace itself with the program, so
+       that the signals launch sends on shutdown reach the program and not just the shell. -->
+
+  <include file="$(dirname)/kyon_mujoco_world_mjcf.launch">
+    <arg name="mjcf" value="$(var mjcf)"/>
+    <arg name="mjcf_cmd" value="$(var mjcf_cmd)"/>
+    <arg name="arms" value="$(var arms)"/>
+    <arg name="legs" value="$(var legs)"/>
+    <arg name="payload" value="$(var payload)"/>
+    <arg name="wheels" value="$(var wheels)"/>
+    <arg name="velodyne" value="$(var velodyne)"/>
+    <arg name="sensors" value="$(var sensors)"/>
+    <arg name="dagana" value="$(var dagana)"/>
+    <arg name="feet" value="$(var feet)"/>
+    <arg name="steering_wheels" value="$(var steering_wheels)"/>
+    <arg name="varta" value="$(var varta)"/>
+    <arg name="ft_sensors" value="$(var ft_sensors)"/>
+    <arg name="camera_front_up" value="$(var camera_front_up)"/>
+    <arg name="camera_front_down" value="$(var camera_front_down)"/>
+    <arg name="extra_xml_cmd" value="$(var extra_xml_cmd)"/>
+    <arg name="world" value="$(var world)"/>
+  </include>
+
+  <executable cmd="sleep 5 &amp;&amp; exec xbot2-core -C $(var xbot_cfg_dir)/xbotcore_kyon_ros2.yaml --hw mj" shell="true" output="screen"/>
+  <executable cmd="sleep 5 &amp;&amp; exec $(dirname)/launch_kyon_grasp_camzmq_mujoco.sh"                     shell="true" output="screen"/>
+
+</launch>

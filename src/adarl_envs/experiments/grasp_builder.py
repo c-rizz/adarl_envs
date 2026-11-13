@@ -165,7 +165,11 @@ def runner_builder(seed,
                                                 reference_filter_mode="second_order" if env_builder_args.get("enable_reference_filter", True) else "none",
                                                 geom_overrides=env_builder_args.get("mjx_geom_overrides", None),
                                                 opt_override=env_builder_args.pop("mjx_opt_override", {}),
-                                                opt_preset=env_builder_args.pop("mjx_opt_preset", "default")
+                                                opt_preset=env_builder_args.pop("mjx_opt_preset", "default"),
+                                                # the same scene as mjx's
+                                                render_shadows=env_builder_args.pop("render_shadows", False),
+                                                ground_rgba=env_builder_args.pop("ground_rgba", (0.5,0.5,0.5,1.0)), # flat gray, no checker
+                                                render_znear=0.1
                                                 )
     elif mode == "genesis":
         from adarl.adapters.GenesisJointImpedanceAdapter import GenesisJointImpedanceAdapter
@@ -346,6 +350,7 @@ def runner_builder(seed,
                                                 observe_camera=env_builder_args.pop("observe_camera"),
                                                 observe_object_pose=env_builder_args.pop("observe_object_pose"),
                                                 observe_initial_object_pose=env_builder_args.pop("observe_initial_object_pose"),
+                                                allow_object_pose_placeholder=env_builder_args.pop("allow_object_pose_placeholder", False),
                                                 manipulator_all_links=env_builder_args.pop("manipulator_links"),
                                                 gripper_link_transforms=env_builder_args.pop("gripper_link_transforms"),
                                                 table_height=env_builder_args.pop("table_height"),
@@ -833,7 +838,9 @@ def get_kyon_args(robot_options : dict = {}):
                                                     [[ j_pos_range_legs, 0.9, 0.9],
                                                      [ j_pos_range_legs, 0.9, 0.9]]) for k in leg_joints},
             "control_limits_minmax_pve" : None,
-            "enable_link_collisions" : [ ],
+            # The env adds the feet and the object, the knees touch the ground when the robot kneels or falls
+            "enable_link_collisions" : ([((rname, f"knee_{i}"), [("ground","ground_link")]) for i in range(1,5)]
+                                        if spawn_legs else [ ]),
             "manipulator_links" : [(rname, f"dagana_{ctrl_arm_id}_base"), (rname, f"dagana_{ctrl_arm_id}_claw")],
             "gripper_links" : [(rname, f"dagana_{ctrl_arm_id}_base"), (rname, f"dagana_{ctrl_arm_id}_claw")],
             # The clamp joint is agent-controlled, so the gripper-closing rewards can act on it.

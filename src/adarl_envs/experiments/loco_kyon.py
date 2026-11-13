@@ -303,6 +303,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
             "feet_ground_time"     : gamma_long,
             "feet_on_ground"       : gamma_long,
             "feet_step_height"     : gamma_long,
+            "feet_clearance"       : gamma_long,
             "heading"              : gamma_long,
             "heading_velocity"     : gamma_long,
             "health"               : gamma_long,

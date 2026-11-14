@@ -22,6 +22,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         train_envs = 4096
     elif algo == "asac":
         train_envs = 2048
+    elif algo == "sac_128env":
+        train_envs = 128
     elif algo == "sac_small":
         train_envs = 8
     else:
@@ -312,7 +314,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                             # #  eval_conf_video_feasible,
                             # #  eval_conf_video_jump_feasible
                         ]
-    if algo.lower() == "sac":
+    if algo.lower() in ["sac", "sac_128env"]:
         sac_train(  seed,
                     folderName,
                     run_id,

@@ -647,6 +647,30 @@ def get_quad_args():
 robot_args_registry["quad"] = get_quad_args
 
 
+def kyon_revolute_dof_overrides(rname : str = "kyon") -> dict[str, dict]:
+    """Per-joint armature/damping/frictionloss for the kyon joints, as in the joint classes of
+    iit-kyon-ros-pkg/kyon_mujoco/mjcf/kyon_options.xml.xacro. The joints that are not in there
+    (e.g. the ankle pitch of the flat feet) get the None-key defaults."""
+    # class: (armature, damping, frictionloss), joints
+    classes = {
+        "kyon_arm":    ((0.4,  3.0,  5.0),  [f"{jn}{i}" for jn in ["shoulder_yaw_", "shoulder_pitch_", "elbow_pitch_", "wrist_pitch_", "wrist_yaw_"] for i in (1,2)]),
+        "kyon_leg":    ((0.25, 1.8,  5.0),  [f"{jn}{i}" for jn in ["hip_roll_", "hip_pitch_", "knee_pitch_"] for i in range(1,5)]),
+        "kyon_ankle":  ((0.4,  3.0,  5.0),  [f"ankle_yaw_{i}" for i in range(1,5)]),
+        "kyon_wheel":  ((0.1,  0.01, 0.01), [f"wheel_joint_{i}" for i in range(1,5)]),
+        "kyon_dagana": ((0.4,  3.0,  5.0),  [f"dagana_{i}_clamp_joint" for i in (1,2)]),
+    }
+    default = (0.234, 1.7, 4.68)
+    overrides = {"revolute_dof_armature_override" : {None: default[0]},
+                 "revolute_dof_damping_override" : {None: default[1]},
+                 "revolute_dof_frictionloss_override" : {None: default[2]}}
+    for values, joints in classes.values():
+        for jn in joints:
+            overrides["revolute_dof_armature_override"][(rname, jn)] = values[0]
+            overrides["revolute_dof_damping_override"][(rname, jn)] = values[1]
+            overrides["revolute_dof_frictionloss_override"][(rname, jn)] = values[2]
+    return overrides
+
+
 def get_kyon_args(robot_options : dict = {}):
     enable_arms = robot_options.get("enable_arms", False)
     # Flat feet instead of the contact spheres: the wheeled leg with a triangular foot plate where the
@@ -828,15 +852,12 @@ def get_kyon_args(robot_options : dict = {}):
             "ctrl_joints_damping" :20.0,
             "default_max_joint_impedance_ctrl_torque" : 150.0,
             "max_joint_impedance_ctrl_torques" : {jn:ankle_eff_ctrl_lim for jn in ankle_joints} if feet else {},
-            "revolute_dof_damping_override" : 1.0,
             "mjx_opt_preset" : "faster",
             "mjx_opt_override" : {  
                                     #"noslip_iterations" : 10,
                                     #   "impratio" : 10.0,
                                     "cone" : 1},
-            "revolute_dof_frictionloss_override" : 4.68,
-            "revolute_dof_damping_override" : 1.7,
-            "revolute_dof_armature_override" : 0.234
+            **kyon_revolute_dof_overrides("kyon"),
             # "mjx_geom_overrides" : {"kyon#contact_1" : {"solimp" : np.array([0.9, 0.95, 0.036, 0.5, 2.0]),
             #                                             "friction" : np.array([0.8, 0.005, 0.0001])},
             #                         "kyon#contact_2" : {"solimp" : np.array([0.9, 0.95, 0.036, 0.5, 2.0]),

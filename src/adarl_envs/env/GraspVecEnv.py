@@ -575,6 +575,9 @@ class GraspVecEnv(RobotVecEnv):
                                 else [robot_init_args.ground_link])
         cube_colliding_links += self._grasping_conf.grasping_init_args.manipulator_all_links
         robot_init_args.enable_link_collisions.append((self._grasping_conf.grasping_init_args.target_object_link, cube_colliding_links))
+        # The manipulator must not pass through the floor either
+        # for link in self._grasping_conf.grasping_init_args.manipulator_all_links:
+        #     robot_init_args.enable_link_collisions.append((link, [robot_init_args.ground_link]))
         # Enable physical collisions between each foot and the ground so the feet (e.g. the legs,
         # when spawned) rest on the floor instead of passing through it.
         for foot in grasp_init_args.feet_contact_links:

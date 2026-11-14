@@ -142,11 +142,11 @@ def find_recorder_wrapper(env) -> EnvRunnerRecorderWrapper | None:
 
 
 
-def grasp_builder_and_args():
+def grasp_builder_and_args(args : dict[str,Any]):
     # Must be the step length the policy was trained with (solve_grasp_env.py): it sets the control
     # rate, and the time the frame stack spans.
     step_length_sec = 40/1024  # use multiples of 1/1024 to keep it representable in binary (so we can step precisely)
-    max_steps_per_episode = 500 #int(ep_duration_sec/step_length_sec)
+    max_steps_per_episode = 150 #int(ep_duration_sec/step_length_sec)
     mode = args["mode"].lower()
     realworld = mode == "xbot-zmq"
 
@@ -179,8 +179,13 @@ def grasp_builder_and_args():
         "reward_joint_torque_weight" :          0.001, 
         "reward_joint_position_limit_weight" :  0.0,
         "reward_joint_position_weight" :        4.0,
-        "reward_object_pose_weight" :           2.0,
+        "reward_object_pose_weight" :           0.0,
         "reward_gripper_pose_weight" :          1.0,
+        "reward_gripper_close_weight" :         0.0, # close the gripper near the object
+        "reward_gripper_grasp_weight" :         0.0, # close the gripper *on* the object (contact-gated)
+        "reward_joint_stand_position_weight" :  1.0, # only in the blind episodes
+        "reward_joint_stand_velocity_weight" :  1.0, # only in the blind episodes
+        "gripper_close_distance" :              0.05,
         "reward_height_position_weight" :       2.0,
         "reward_pitchnroll_weight" :            1.0,
         "reward_velocity_tracking_weight" :     0.0,
@@ -287,13 +292,10 @@ def grasp_builder_and_args():
             "spawn_zed_cameras" : True
         },
         "mjx_warp_nccdmax" : 20,
+        "mjx_warp_disabled_overflow_warnings" : 1 << 9 | 1 << 10, # solver and linesearch iterations, printed at every step on the pyramids
         "observe_impulses" : False,
         "observe_randomizations" : False,
         "safety_cooldown_halflife_sec" : 1.0,
-        "reward_gripper_close_weight" : 0.5,
-        "reward_gripper_grasp_weight" : 0.0,
-        "reward_joint_stand_position_weight" : 5.0, # only in the blind episodes
-        "reward_joint_stand_velocity_weight" : 1.0, # only in the blind episodes
         "gripper_close_distance" : 0.05,
         "use_depth_cam" : True,
         "use_gray_cam" : True,
@@ -314,51 +316,51 @@ def grasp_builder_and_args():
     }
 
     env_builder_args.update({
-        "enable_rendering" : not realworld, # the real robot's images come from camzmq, not a renderer
-        "record_video" : not realworld,
-        "verbose_infos" : (not skip_optionals) or record,
-        "minimal_infos" : skip_optionals or not record,
-        "video_save_freq" : 1 if record else 0,
-        "log_info_stats" : (not skip_optionals) or record,
-        "noise_action_delay_mustd_std" : (0.0,0.0,0.0),
-        "noise_action_mustd" : (0.0,0.0),
-        "noise_abs_obs_joints_pve_ep_mustd_step_std" :  (0.0, 0.0, 0.0),
-        "noise_abs_obs_linvel_ep_mustd_step_std" :      (0.0, 0.0, 0.0),
-        "noise_abs_obs_linacc_ep_mustd_step_std" :      (0.0, 0.0, 0.0),
-        "noise_abs_obs_angvel_ep_mustd_step_std" :      (0.0, 0.0, 0.0),
-        "noise_abs_obs_posz_ep_mustd_step_std" :        (0.0, 0.0, 0.0),
-        "noise_abs_obs_gravity_ep_mustd_step_std" :     (0.0, 0.0, 0.0),
-        "ui_camera_resolution_hw" : pixel_resolution,
-        "randomized_initial_joint_pose_range" : 0.0,
-        "randomized_homing_body_position_minmax_xyz" : None, # keep the base at its homing spot
-        "randomized_com_xyz_diff_distribution" : ("normal",([0.,0.,0.],[0.10*r,0.02*r,0.02*r])),
-        "randomized_friction_slide_spin_roll_ratios" : ("uniform", ([0.8*r,0.8*r,0.8*r],[1.5*r,1.5*r,1.5*r])),
-        "randomized_dof_frictionloss_ratios"         : ("uniform", [0.9*r,1.1*r]),
-        "randomized_dof_damping_ratios"              : ("uniform", [0.9*r,1.1*r]),
-        "randomized_gains_damping_ratio_epstd"       : 0.0*r,
-        "randomized_gains_stiffness_ratio_epstd"     : 0.0*r,
-        "randomized_mass_ratios" : ("normal", (1.0, 0.1*r)),
-        "randomized_object_mass_ratios" : ("uniform", [0.5*r,2.0*r]),
         "blind_episodes_ratio" : 0,
-        "randomized_ground_tint" : ("uniform", [0.4*r,1.4*r]),
-        "randomized_object_color" : ("uniform", [0.2*r,1.0*r]),
-        "randomized_light_tilt_deg" : ("uniform", [-30.0*r,30.0*r]),
-        "randomized_light_intensity" : ("uniform", [0.5*r,1.5*r]), # needs mujoco 3.17
-        "randomized_light_ambient" : ("uniform", [0.5*r,2.0*r]), # needs mujoco 3.17
-        "randomized_camera_pos_m" : ("uniform", [-0.005*r,0.005*r]),
-        "randomized_camera_rot_deg" : ("uniform", [-2.0*r,2.0*r]),
+        "enable_rendering" : not realworld, # the real robot's images come from camzmq, not a renderer
+        "goal_resampling_probability_per_sec" : 0.0,
         "image_brightness" : ("uniform", [-0.15*r,0.15*r]),
         "image_contrast" : ("uniform", [0.7*r,1.3*r]),
         "image_gamma" : ("uniform", [0.7*r,1.4*r]),
         "image_noise_std" : ("uniform", [0.0,0.02*r]),
-        "randomized_depth_scale" : ("uniform", [1.0-0.004*r,1.0+0.004*r]), # +-3 mm at 0.75 m
-        "observe_visual_randomizations" : False,
-        "render_shadows" : False,
-        "randomized_dof_armature_ratios" : ("uniform", [0.9*r,1.1*r]),
-        "randomized_reference_filter_distribution" : ("uniform", (20.0, 50.0)),
         "impulse_probability_per_sec" : 0.0,
+        "log_info_stats" : (not skip_optionals) or record,
+        "minimal_infos" : skip_optionals or not record,
+        "noise_abs_obs_angvel_ep_mustd_step_std" :      (0.0, 0.0, 0.0),
+        "noise_abs_obs_gravity_ep_mustd_step_std" :     (0.0, 0.0, 0.0),
+        "noise_abs_obs_joints_pve_ep_mustd_step_std" :  (0.0, 0.0, 0.0),
+        "noise_abs_obs_linacc_ep_mustd_step_std" :      (0.0, 0.0, 0.0),
+        "noise_abs_obs_linvel_ep_mustd_step_std" :      (0.0, 0.0, 0.0),
+        "noise_abs_obs_posz_ep_mustd_step_std" :        (0.0, 0.0, 0.0),
+        "noise_action_delay_mustd_std" : (0.0,0.0,0.0),
+        "noise_action_mustd" : (0.0,0.0),
+        "observe_visual_randomizations" : False,
+        "randomized_camera_pos_m" : ("uniform", [-0.005*r,0.005*r]),
+        "randomized_camera_rot_deg" : ("uniform", [-2.0*r,2.0*r]),
+        "randomized_com_xyz_diff_distribution" : ("normal",([0.,0.,0.],[0.10*r,0.02*r,0.02*r])),
+        "randomized_depth_scale" : ("uniform", [1.0-0.004*r,1.0+0.004*r]), # +-3 mm at 0.75 m
+        "randomized_dof_armature_ratios" : ("uniform", [0.9*r,1.1*r]),
+        "randomized_dof_damping_ratios"              : ("uniform", [0.9*r,1.1*r]),
+        "randomized_dof_frictionloss_ratios"         : ("uniform", [0.9*r,1.1*r]),
+        "randomized_friction_slide_spin_roll_ratios" : ("uniform", ([0.8*r,0.8*r,0.8*r],[1.5*r,1.5*r,1.5*r])),
+        "randomized_gains_damping_ratio_epstd"       : 0.0*r,
+        "randomized_gains_stiffness_ratio_epstd"     : 0.0*r,
+        "randomized_ground_tint" : ("uniform", [0.4*r,1.4*r]),
+        "randomized_homing_body_position_minmax_xyz" : None, # keep the base at its homing spot
+        "randomized_initial_joint_pose_range" : 0.0,
+        "randomized_light_ambient" : ("uniform", [0.5*r,2.0*r]), # needs mujoco 3.17
+        "randomized_light_intensity" : ("uniform", [0.5*r,1.5*r]), # needs mujoco 3.17
+        "randomized_light_tilt_deg" : ("uniform", [-30.0*r,30.0*r]),
+        "randomized_mass_ratios" : ("normal", (1.0, 0.1*r)),
+        "randomized_object_color" : ("uniform", [0.2*r,1.0*r]),
+        "randomized_object_mass_ratios" : ("uniform", [0.5*r,2.0*r]),
+        "randomized_reference_filter_distribution" : ("uniform", (20.0, 50.0)),
+        "record_video" : not realworld,
+        "render_shadows" : False,
         "show_gui" : args["gui"],
-        "goal_resampling_probability_per_sec" : 0.0,
+        "ui_camera_resolution_hw" : pixel_resolution,
+        "verbose_infos" : (not skip_optionals) or record,
+        "video_save_freq" : 1 if record else 0,
         "walltime_factor" : args["rt_factor"],
     })
     if realworld:
@@ -381,7 +383,7 @@ def grasp_builder_and_args():
 
 
 def runFunction(seed, folderName, resumeModelFile, run_id, args):
-    builder, env_builder_args, step_length_sec = grasp_builder_and_args()
+    builder, env_builder_args, step_length_sec = grasp_builder_and_args(args)
 
     return play(seed,
                 folderName,
@@ -465,6 +467,7 @@ def play(seed, folderName, run_id, args,
     keyboard_listener : KeyboardListener = None
     gamepad : "GamepadTeleop | None" = None
 
+    t0 = time.monotonic()
     if render:
         img = env.render()
         dbg_img.helper.publishDbgImg("render", img_callback=lambda: img)
@@ -629,12 +632,13 @@ def play(seed, folderName, run_id, args,
                 full_step_wallduration = time.monotonic()-t0
                 set_disable_clear_recorded_times(False)
                 print_recorded_times()
-                ggLog.info(f"step = {step_count: 3d} rtfactor = {step_length_sec/full_step_wallduration:.2f}"
+                ggLog.info(f"\n"
+                           f" step = {step_count: 3d} rtfactor = {step_length_sec/full_step_wallduration:.2f}"
                            f" max_rtfactor = {step_length_sec/step_wallduration:.2f} tpred={t0_step-t0_pred:1.4f}"
                            f" tstep={t1_step-t0_step:1.4f} \t"
                            f" goal_xyz=[{goal_obj_pose[0]:.3f}, {goal_obj_pose[1]:.3f}, {goal_obj_pose[2]:.3f}] \t"
-                           f" obj2goal_dist={obj2goal_dist} \t"
-                           f" obj2hand_dist={obj2hand_dist}")
+                           f" obj2goal_dist={obj2goal_dist:{'.2f' if isinstance(obj2goal_dist, (int, float)) else ''}} \t"
+                           f" obj2hand_dist={obj2hand_dist:{'.2f' if isinstance(obj2hand_dist, (int, float)) else ''}}")
             if step_count>0:
                 rewards.append(th.as_tensor(ep_reward,device="cpu").sum().item())
                 durations.append(th.as_tensor(step_count,device="cpu").item())
@@ -655,8 +659,9 @@ def play(seed, folderName, run_id, args,
             gamepad.close()
     rewards = np.array(rewards)
     durations = np.array(durations)
-    results = f"Collected {len(rewards)} episodes\n" + \
-              f"Avg reward = {rewards.mean()} +- {rewards.std()} std\n" + \
+    tf = time.monotonic()
+    results = f"Collected {len(rewards)} episodes in {tf - t0:.2f}s\n" + \
+              f"Avg reward = {rewards.mean()} +- {rewards.std()} std, ci = {1.96 * rewards.std() / np.sqrt(len(rewards)):.2f}\n" + \
               f"Avg durations = {durations.mean()} +- {durations.std()} std\n"
     ggLog.info(results)
     env.close()

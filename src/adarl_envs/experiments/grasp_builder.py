@@ -18,7 +18,7 @@ import copy
 from rreal.algorithms.sac_helpers import build_vec_env, VecEnvRunnerBuilderProtocol
 from math import pi
 from rreal.algorithms.sac_helpers import VecEnvBuilderProtocol, EnvBuilderProtocol
-from adarl_envs.experiments.loco_builder import get_robot_string_and_format, set_asset_texture_paths
+from adarl_envs.experiments.loco_builder import get_robot_string_and_format, set_asset_texture_paths, kyon_revolute_dof_overrides
 import pydescriptions
 from adarl_envs.paths import descriptions_dir
 
@@ -148,8 +148,7 @@ def runner_builder(seed,
                                     th_device = th_device)
     elif mode == "mujoco":
         from adarl.adapters.MujocoJointImpedanceAdapter import MujocoJointImpedanceAdapter
-        if num_envs != 1:
-            raise RuntimeError(f"The 'mujoco' adapter (mujoco classic) only supports a single environment, but got num_envs={num_envs}")
+        # num_envs environments, simulated on up to one CPU thread each (mujoco.batch)
         ground_link = ("ground","ground_link")
         # MujocoJointImpedanceAdapter always renders and runs on cpu; it does not take enable_rendering/show_gui.
         env_builder_args.pop("enable_rendering", None)
@@ -851,9 +850,7 @@ def get_kyon_args(robot_options : dict = {}):
             "ctrl_joints_stiffness" : 500.0,
             "ctrl_joints_damping" : 20.0,
             "mjx_opt_preset" : "faster",
-            "revolute_dof_frictionloss_override" : 4.68,
-            "revolute_dof_damping_override" : 1.7,
-            "revolute_dof_armature_override" : 0.234,
+            **kyon_revolute_dof_overrides(rname),
             "gripper_link_transforms" : [(0.0,   -0.0145,  0.151,     0.0, 0.0, 0.0, 1.0),
                                          (-0.107, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0)],
             "held_joints_damping" :   {"default": 50.0},

@@ -47,7 +47,7 @@
 			<material name="color"/>
 	    </visual>
         <xacro:if value="${has_collision}">
-            <collision>
+            <collision name="collision">
                 <origin xyz="0 0 0" rpy="0 0 0"/>
                 <geometry>
                     <box size="${size} ${size} ${size}"/>

@@ -233,18 +233,25 @@ class GrapVecEnvInitArgs():
     gripper_closes_at_lower_limit : bool = True
     """Whether the gripper joints are closed at their lower control limit (and open at the upper
     one). Set to False for grippers with the opposite convention."""
-    gripper_link_transforms : list[tuple[float,float,float,float,float,float,float]] | None = None
-    """Per gripper-link transform applied when computing the overall gripper pose.
+    gripper_link_transforms : (list[tuple[float,float,float,float,float,float,float]]
+                               | list[list[tuple[float,float,float,float,float,float,float]]] | None) = None
+    """Per gripper-link transforms that define the gripper's points.
 
-    One transform per entry in ``gripper_links``, each expressed in the corresponding
-    gripper link frame as ``(x, y, z, qx, qy, qz, qw)``. The transform is applied to the
-    link pose before the link positions are averaged into the overall gripper position,
-    so it can be used to move the reference point e.g. to the middle of the fingertips
-    instead of the link origin reported by the robot description.
+    Either one transform per entry in ``gripper_links``, or a list of K transforms per entry (the
+    same K for all of them). Each is expressed in the corresponding gripper link frame as
+    ``(x, y, z, qx, qy, qz, qw)``. Gripper point k is the average over the links of each link's
+    k-th transformed position, so it can be placed e.g. in the middle of the fingertips instead of
+    at the link origins reported by the robot description.
+
+    The gripper position is the average of the K points. The distance of the object from the
+    gripper (obj2hand) is measured from the points: from the point itself with one, from the
+    segment between them with two, from the polyline through them with more. So with a segment
+    the object is equally well placed anywhere along it.
     If ``None``, an identity transform is used for every gripper link.
     """
     obs_camera_resolution : int = 64
     obs_camera_render_resolution : int = 64
+    manipulator_ground_collision : bool = True
     
 
 @dataclass
@@ -284,6 +291,7 @@ class GraspVecEnv(RobotVecEnv):
     STATE_GRASPING_VELOCITIES = "grasp_velocities"
     STATE_FEET = "feet"
     STATE_GRIPPER = "gripper"
+    STATE_GRIPPER_POINTS = "gripper_points"
     STATE_CAMERA = "camera"
     STATE_DEPTH = "depth"
     STATE_DEPTH_UNALTERED = "depth_unaltered"
@@ -324,6 +332,7 @@ class GraspVecEnv(RobotVecEnv):
         use_external_head_camera : bool
         split_rewards : bool
         gripper_link_transforms : th.Tensor
+        """Shape (gripper links, points, 7), see GrapVecEnvInitArgs.gripper_link_transforms."""
         show_gripper_marker : bool
         show_goal_marker : bool
         grasping_init_args : GrapVecEnvInitArgs
@@ -439,14 +448,17 @@ class GraspVecEnv(RobotVecEnv):
 
         num_gripper_links = len(grasp_init_args.manipulator_tip_links)
         if grasp_init_args.gripper_link_transforms is None:
-            gripper_link_transforms = th.zeros((num_gripper_links, 7), device=th_device, dtype=th.float32)
-            gripper_link_transforms[:, 6] = 1.0 # identity quaternion (qw = 1)
+            gripper_link_transforms = th.zeros((num_gripper_links, 1, 7), device=th_device, dtype=th.float32)
+            gripper_link_transforms[:, :, 6] = 1.0 # identity quaternion (qw = 1)
         else:
             gripper_link_transforms = self._thtens(grasp_init_args.gripper_link_transforms)
-            if gripper_link_transforms.shape != (num_gripper_links, 7):
-                raise ValueError(f"gripper_link_transforms must have shape ({num_gripper_links}, 7) "
-                                 f"(one (x,y,z,qx,qy,qz,qw) transform per gripper link), "
-                                 f"got {tuple(gripper_link_transforms.shape)}")
+            if gripper_link_transforms.dim() == 2:
+                gripper_link_transforms = gripper_link_transforms.unsqueeze(1) # one point per link
+            if (gripper_link_transforms.dim() != 3 or gripper_link_transforms.shape[0] != num_gripper_links
+                or gripper_link_transforms.shape[1] < 1 or gripper_link_transforms.shape[2] != 7):
+                raise ValueError(f"gripper_link_transforms must have shape ({num_gripper_links}, 7) or "
+                                 f"({num_gripper_links}, K, 7) (one or K (x,y,z,qx,qy,qz,qw) transforms per "
+                                 f"gripper link), got {tuple(th.as_tensor(grasp_init_args.gripper_link_transforms).shape)}")
         obs_cam_render_resolution_hw = (grasp_init_args.obs_camera_render_resolution,
                                         int(grasp_init_args.obs_camera_render_resolution*16/10))
         if not 0.0 <= grasp_init_args.stereo_degradation_ratio <= 1.0:
@@ -576,8 +588,9 @@ class GraspVecEnv(RobotVecEnv):
         cube_colliding_links += self._grasping_conf.grasping_init_args.manipulator_all_links
         robot_init_args.enable_link_collisions.append((self._grasping_conf.grasping_init_args.target_object_link, cube_colliding_links))
         # The manipulator must not pass through the floor either
-        # for link in self._grasping_conf.grasping_init_args.manipulator_all_links:
-        #     robot_init_args.enable_link_collisions.append((link, [robot_init_args.ground_link]))
+        if self._grasping_conf.grasping_init_args.manipulator_ground_collision:
+            for link in self._grasping_conf.grasping_init_args.manipulator_all_links:
+                robot_init_args.enable_link_collisions.append((link, [robot_init_args.ground_link]))
         # Enable physical collisions between each foot and the ground so the feet (e.g. the legs,
         # when spawned) rest on the floor instead of passing through it.
         for foot in grasp_init_args.feet_contact_links:
@@ -674,6 +687,7 @@ class GraspVecEnv(RobotVecEnv):
         self._stats["ep_obj2hand_dist"] = self._thzeros((self._configuration.vec_size,))
         self._stats["ep_obj2goal_dist"] = self._thzeros((self._configuration.vec_size,))
         self._stats["ep_obj_travel"] = self._thzeros((self._configuration.vec_size,))
+        self._stats["ep_avg_obj_z"] = self._thzeros((self._configuration.vec_size,))
 
     @override
     def _build(self):
@@ -902,6 +916,32 @@ class GraspVecEnv(RobotVecEnv):
         # Gripper-object contact only drives the grasping reward, so it is not observed.
         self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_GRIPPER,
                                                              gripper_state_helper,
+                                                             obs_defs={"base":{"observable":False,"concatenate":False,"noise":None},
+                                                                       "privileged":{"observable":False,"concatenate":False,"noise":None}})
+
+        # The gripper's points, in the body frame as the grasping poses. They are fixed with respect to
+        # the gripper pose, which is observed, and only drive the obj2hand distance: not observed.
+        self.GRIPPER_POINTS = IntEnum("GRIPPER_POINTS",
+                                      [f"POINT_{k}" for k in range(self._grasping_conf.gripper_link_transforms.shape[1])],
+                                      start=0)
+        gripper_points_state_helper = ThBoxStateHelper( field_names=[e for e in self.GRIPPER_POINTS],
+                                              dtype=self._obs_dtype,
+                                              th_device=self._th_device,
+                                              field_size=(3,),
+                                              fields_minmax={p : [-10, 10] for p in self.GRIPPER_POINTS},
+                                              vec_size=adapter.vec_size(),
+                                              history_length=1,
+                                              observation_definitions={
+                                                "base": ThBoxStateHelper.SimpleObsDef(
+                                                        obs_history_length=1,
+                                                        observable_fields=None,
+                                                        observable_subfields=None),
+                                                "privileged": ThBoxStateHelper.SimpleObsDef(
+                                                        obs_history_length=1,
+                                                        observable_fields=None,
+                                                        observable_subfields=None)})
+        self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_GRIPPER_POINTS,
+                                                             gripper_points_state_helper,
                                                              obs_defs={"base":{"observable":False,"concatenate":False,"noise":None},
                                                                        "privileged":{"observable":False,"concatenate":False,"noise":None}})
         
@@ -1309,28 +1349,32 @@ class GraspVecEnv(RobotVecEnv):
         new_inst_state = super()._get_new_instantaneous_state(super_adapter_data)
 
         # Apply the per-link transforms (expressed in each gripper link frame) before
-        # averaging the link positions. This allows moving the reference point, e.g. to
+        # averaging the link positions. This allows moving the reference points, e.g. to
         # the middle of the fingertips instead of the link origin reported by the robot.
+        # Each link has the same number of transforms: averaging the k-th one of every link gives
+        # the gripper's k-th point, and the gripper position is the average of the points.
         vec_size = current_gripper_poses.shape[0]
         num_gripper_links = current_gripper_poses.shape[1]
+        num_gripper_points = self._grasping_conf.gripper_link_transforms.shape[1]
         link_pos = current_gripper_poses[:,:,:3]
         link_quat = current_gripper_poses[:,:,3:7]
-        transforms = self._grasping_conf.gripper_link_transforms.unsqueeze(0).expand(vec_size, num_gripper_links, 7)
-        transform_trans = transforms[:,:,:3]
-        transform_quat = transforms[:,:,3:7]
-        link_offset_world = th_quat_rotate(transform_trans, link_quat) # transform translation expressed in world frame
-        transformed_link_pos = link_pos + link_offset_world
-        transformed_link_quat = quat_mul_xyzw(link_quat, transform_quat)
+        transforms = self._grasping_conf.gripper_link_transforms.unsqueeze(0).expand(vec_size, num_gripper_links, num_gripper_points, 7)
+        link_quat_per_point = link_quat.unsqueeze(2).expand(vec_size, num_gripper_links, num_gripper_points, 4)
+        # transform translations expressed in world frame, (vec_size, links, points, 3)
+        link_offset_world = th_quat_rotate(transforms[...,:3].reshape(-1,3),
+                                           link_quat_per_point.reshape(-1,4)).view(vec_size, num_gripper_links, num_gripper_points, 3)
+        gripper_points = (link_pos.unsqueeze(2) + link_offset_world).mean(dim=1) # (vec_size, points, 3)
 
-        gripper_pos = transformed_link_pos.mean(dim=1)
-        # gripper_quat = average_quaternions(transformed_link_quat)
-        gripper_quat = transformed_link_quat[:,0] # for now just take the first gripper link's orientation as the gripper orientation, averaging can be weird if the gripper is closed and the fingers are in contact with the object, resulting in noisy orientations
+        gripper_pos = gripper_points.mean(dim=1)
+        # For now just take the first gripper link's orientation as the gripper orientation, averaging can be weird if the
+        # gripper is closed and the fingers are in contact with the object, resulting in noisy orientations
+        gripper_quat = quat_mul_xyzw(link_quat[:,0], transforms[:,0,0,3:7])
         current_gripper_pose = th.cat([gripper_pos, gripper_quat], dim=1)
-        # Velocity of the transformed (rigidly-attached) point: v_point = v_link + omega x r.
-        # The angular velocity is unchanged by a rigid offset.
+        # Velocity of the transformed (rigidly-attached) point: v_point = v_link + omega x r, with each
+        # link's r being the average of its points. The angular velocity is unchanged by a rigid offset.
         link_linvel = current_gripper_linvel_angvel[:,:,:3]
         link_angvel = current_gripper_linvel_angvel[:,:,3:6]
-        transformed_link_linvel = link_linvel + th.linalg.cross(link_angvel, link_offset_world, dim=-1)
+        transformed_link_linvel = link_linvel + th.linalg.cross(link_angvel, link_offset_world.mean(dim=2), dim=-1)
         gripper_linvel = transformed_link_linvel.mean(dim=1)
         gripper_angvel = link_angvel.mean(dim=1)
 
@@ -1366,6 +1410,10 @@ class GraspVecEnv(RobotVecEnv):
                               self.GRASPING_POSES.INITIAL_OBJ_POSE : self._grasping_episode_config.initial_object_pose.expand(self.num_envs,7),
                               self.GRASPING_POSES.GRIPPER_POSE : gripper_pose.expand(self.num_envs,7)}
         new_inst_state[self.STATE_GRASPING] = new_grasping_state
+        gripper_points_body = th_quat_rotate((gripper_points - body_pos.unsqueeze(1)).reshape(-1,3),
+                                             conj_body_quat.unsqueeze(1).expand(vec_size, num_gripper_points, 4).reshape(-1,4)
+                                             ).view(vec_size, num_gripper_points, 3)
+        new_inst_state[self.STATE_GRIPPER_POINTS] = {p : gripper_points_body[:,p].expand(self.num_envs,3) for p in self.GRIPPER_POINTS}
 
         new_grasping_velocities = {self.GRASPING_VELOCITIES.OBJECT_LINVEL: current_object_linvel_angvel[:, :3].expand(self.num_envs,3),
                                    self.GRASPING_VELOCITIES.OBJECT_ANGVEL: current_object_linvel_angvel[:, 3:6].expand(self.num_envs,3),
@@ -1507,9 +1555,8 @@ class GraspVecEnv(RobotVecEnv):
 
         obj_position = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.OBJECT_POSE,:3]
         goal_position = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.GOAL_POSE,:3]
-        gripper_position = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.GRIPPER_POSE,:3]
         obj2goal_dist = th.linalg.norm(obj_position - goal_position, dim = -1)
-        obj2hand_dist = th.linalg.norm(obj_position - gripper_position, dim = -1)
+        obj2hand_dist = self._obj2hand_distance(state)
         obj2hand_dist_raw = obj2hand_dist # unshifted, used to gate the gripper-closing reward
         min_gripper_dist = 0.025 # Below this distance, the gripper is considered to be "touching" the object, and the reward is saturated
         obj2hand_dist = obj2hand_dist.clamp(min=min_gripper_dist)-min_gripper_dist
@@ -1664,6 +1711,11 @@ class GraspVecEnv(RobotVecEnv):
         self._stats["ep_obj_travel"]             = (self._stats["ep_obj_travel"] + obj_travel) # Elements with step_count == 0 will be inf
         masked_assign(self._stats["ep_obj_travel"],         starting_eps, obj_travel)
 
+        # Average over the episode so far of the object's height, in the world frame
+        obj_z = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.ABS_OBJECT_POSE,2]
+        self._stats["ep_avg_obj_z"] = (self._stats["ep_avg_obj_z"]*(step_counts-1) + obj_z)/step_counts # Elements with step_count == 0 will be inf
+        masked_assign(self._stats["ep_avg_obj_z"], starting_eps, obj_z)
+
         # self._stats["obj2hand_dist"] = self._thzeros((self._configuration.vec_size, self._buff_sizes))
         # self._stats["obj2goal_dist"] = self._thzeros((self._configuration.vec_size, self._buff_sizes))
         # self._stats["ep_obj2hand_dist"] = self._thzeros((self._configuration.vec_size,))
@@ -1701,11 +1753,11 @@ class GraspVecEnv(RobotVecEnv):
 
         obj_position = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.OBJECT_POSE,:3]
         goal_position = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.GOAL_POSE,:3]
-        gripper_position = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.GRIPPER_POSE,:3]
         obj2goal_dist = th.linalg.norm(obj_position - goal_position, dim = -1)
-        obj2hand_dist = th.linalg.norm(obj_position - gripper_position, dim = -1)
+        obj2hand_dist = self._obj2hand_distance(state)
         i["obj2hand_dist"] = obj2hand_dist
         i["obj2goal_dist"] = obj2goal_dist
+        i["ep_avg_obj_z"] = self._stats["ep_avg_obj_z"] # reported also with minimal_infos, which leaves the stats out
 
         sub_rews = {}
         self.compute_rewards(state, sub_rews)
@@ -1837,6 +1889,21 @@ class GraspVecEnv(RobotVecEnv):
     @override
     def are_states_terminal(self, states) -> th.Tensor:
         return super().are_states_terminal(states)
+
+    def _obj2hand_distance(self, state) -> th.Tensor:
+        """Distance of the object from the gripper's points (see gripper_link_transforms): from the
+        point with one of them, from the closest point of the polyline through them with more."""
+        obj_position = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.OBJECT_POSE,:3]
+        points = state[self.STATE_GRIPPER_POINTS][:,0] # (vec_size, points, 3)
+        if points.shape[1] == 1:
+            return th.linalg.norm(obj_position - points[:,0], dim=-1)
+        segments_start = points[:,:-1]
+        segments = points[:,1:] - segments_start # (vec_size, points-1, 3)
+        from_start = obj_position.unsqueeze(1) - segments_start
+        # how far along each segment the object projects, kept within the segment
+        along = ((from_start*segments).sum(dim=-1)/(segments*segments).sum(dim=-1).clamp(min=1e-12)).clamp(min=0.0, max=1.0)
+        closest = segments_start + along.unsqueeze(-1)*segments
+        return th.linalg.norm(obj_position.unsqueeze(1) - closest, dim=-1).amin(dim=1)
 
     def _set_gripper_marker_pose(self, vec_mask : th.Tensor):
         if isinstance(self._adapter, BaseVecSimulationAdapter) and self._grasping_conf.show_gripper_marker:

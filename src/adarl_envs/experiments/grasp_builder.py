@@ -162,6 +162,11 @@ def runner_builder(seed,
                                                 max_joint_impedance_ctrl_torques=env_builder_args.get("max_joint_impedance_ctrl_torques", {}),
                                                 reference_filter_cutoff_frequency=20.0,
                                                 reference_filter_mode="second_order" if env_builder_args.get("enable_reference_filter", True) else "none",
+                                                # the same joint dynamics as mjx's
+                                                revolute_dof_frictionloss_override  = env_builder_args.get("revolute_dof_frictionloss_override", 1.0),
+                                                revolute_dof_armature_override      = env_builder_args.get("revolute_dof_armature_override", 0.1),
+                                                revolute_dof_damping_override       = env_builder_args.get("revolute_dof_damping_override", 1.0),
+                                                safe_revolute_dof_armature          = env_builder_args.get("safe_revolute_dof_armature", 0.1),
                                                 geom_overrides=env_builder_args.get("mjx_geom_overrides", None),
                                                 opt_override=env_builder_args.pop("mjx_opt_override", {}),
                                                 opt_preset=env_builder_args.pop("mjx_opt_preset", "default"),
@@ -697,6 +702,12 @@ def get_kyon_args(robot_options : dict = {}):
     spawn_legs = robot_options.get("spawn_legs", False)
     ctrl_legs = robot_options.get("ctrl_legs", False)
     spawn_zed_cameras = robot_options.get("spawn_zed_cameras", False)
+    # "revolute": the dagana's claw swings about the clamp joint, which is in radians.
+    # "parallel": the claw slides towards the fixed jaw, the clamp joint is the gap between the jaws in meters.
+    gripper_type = robot_options.get("gripper_type", "revolute")
+    if gripper_type not in ("revolute", "parallel"):
+        raise ValueError(f"Unknown gripper_type '{gripper_type}', expected 'revolute' or 'parallel'")
+    parallel_gripper = gripper_type == "parallel"
     # 500 is what the policies are trained with, but through xbot's explicit impedance loop it makes
     # the held arm chatter: xbot runs want something like the controlled arm's 20.
     spawn_legs = spawn_legs or ctrl_legs
@@ -732,9 +743,19 @@ def get_kyon_args(robot_options : dict = {}):
     homingp = left_arm_homing if ctrl_arm == "left" else right_arm_homing  # shoulder_yaw, shoulder_pitch, elbow_pitch, wrist_pitch, wrist_yaw
     homingp_other_arm = right_arm_homing if ctrl_arm == "left" else left_arm_homing  # shoulder_yaw, shoulder_pitch, elbow_pitch, wrist_pitch, wrist_yaw
     homing = {(rname, j): v for j, v in zip(ctrl_arm_joints, homingp)}
-    homing[(rname, ctrl_gripper_joint)] = 0.3  # gripper open
+    homing[(rname, ctrl_gripper_joint)] = 0.06 if parallel_gripper else 0.3  # gripper open
     homing.update({(rname, j): v for j, v in zip(held_arm_joints, homingp_other_arm)})
-    homing[(rname, held_gripper_joint)] = 0.1
+    homing[(rname, held_gripper_joint)] = 0.01 if parallel_gripper else 0.1
+    # The prismatic clamp of the parallel gripper needs its own gains and dof properties, in N/m,
+    # Ns/m, kg and N. They are the revolute clamp's ones as seen 0.1m from its axis, at mid jaw.
+    parallel_gripper_stiffness = 50000.0
+    parallel_gripper_damping = 2000.0
+    dof_overrides = kyon_revolute_dof_overrides(rname)
+    if parallel_gripper:
+        for jn in gripper_joints:
+            dof_overrides["revolute_dof_armature_override"][(rname, jn)] = 40.0
+            dof_overrides["revolute_dof_damping_override"][(rname, jn)] = 300.0
+            dof_overrides["revolute_dof_frictionloss_override"][(rname, jn)] = 50.0
     homing_ref = homing.copy()
     if spawn_legs:
         hip_pitch = -0.8727 # = -50/180*3.14159
@@ -798,6 +819,7 @@ def get_kyon_args(robot_options : dict = {}):
                                 "fixed_base_x" : -0.2,
                                 "fixed_base_y" : 0.0,
                                 "fixed_base_z" : 0.45,
+                                "dagana_type" : gripper_type,
                                 # "visual_mesh_subfolder":""
                                 },
             "xacro_extra_pkg_paths" : descriptions,
@@ -819,7 +841,7 @@ def get_kyon_args(robot_options : dict = {}):
             "terminating_contact_pairs" : [ ],
             "controlled_joints" : controlled_joints,
             "control_mode_position_delta_max" : {"default": 0.05,
-                                                 (rname, ctrl_gripper_joint): 0.01,
+                                                 (rname, ctrl_gripper_joint): 0.001 if parallel_gripper else 0.01,
                                                  **{(rname, j): 0.01 for j in leg_joints}},
             "randomized_dof_armature_joints" : [JOINT_FILTERS.ALL_REVOLUTE],
             "randomized_mass_links" : [LINK_FILTERS.ALL_ROBOT],
@@ -843,18 +865,24 @@ def get_kyon_args(robot_options : dict = {}):
             "manipulator_links" : [(rname, f"dagana_{ctrl_arm_id}_base"), (rname, f"dagana_{ctrl_arm_id}_claw")],
             "gripper_links" : [(rname, f"dagana_{ctrl_arm_id}_base"), (rname, f"dagana_{ctrl_arm_id}_claw")],
             # The clamp joint is agent-controlled, so the gripper-closing rewards can act on it.
-            # Homing is 0.3 = open, and the joint closes towards its lower limit.
+            # Homing is open, and the joint closes towards its lower limit.
             "gripper_joints" : [(rname, ctrl_gripper_joint)],
             "feet_contact_links" : feet_links,
             "feet_bottom_links" : feet_links,
-            "ctrl_joints_stiffness" : 500.0,
-            "ctrl_joints_damping" : 20.0,
+            "ctrl_joints_stiffness" : ({"default": 500.0, (rname, ctrl_gripper_joint): parallel_gripper_stiffness}
+                                       if parallel_gripper else 500.0),
+            "ctrl_joints_damping" : ({"default": 20.0, (rname, ctrl_gripper_joint): parallel_gripper_damping}
+                                     if parallel_gripper else 20.0),
             "mjx_opt_preset" : "faster",
-            **kyon_revolute_dof_overrides(rname),
-            "gripper_link_transforms" : [(0.0,   -0.0145,  0.151,     0.0, 0.0, 0.0, 1.0),
-                                         (-0.107, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0)],
-            "held_joints_damping" :   {"default": 50.0},
-            "held_joints_stiffness" : {"default": 500.0},
+            **dof_overrides,
+            # Two points on the face of each jaw, 0.03m and 0.09m from where the jaw starts: the gripper
+            # targets the object anywhere on the segment between them, see gripper_link_transforms.
+            "gripper_link_transforms" : [[(0.0,   -0.0145,  0.111,     0.0, 0.0, 0.0, 1.0), (0.0,   -0.0145,  0.171,     0.0, 0.0, 0.0, 1.0)],
+                                         [(-0.067, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0), (-0.127, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0)]],
+            "held_joints_damping" :   {"default": 50.0,
+                                       **({(rname, held_gripper_joint): parallel_gripper_damping} if parallel_gripper else {})},
+            "held_joints_stiffness" : {"default": 500.0,
+                                       **({(rname, held_gripper_joint): parallel_gripper_stiffness} if parallel_gripper else {})},
             "table_height" : ("uniform", (0.001, 0.001)),
             "spawn_table" : False, # the object lies on the floor
         }

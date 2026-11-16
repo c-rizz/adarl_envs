@@ -4,6 +4,7 @@ from __future__ import annotations
 def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
     import copy
+    import numpy as np
     import torch as th
     from rreal.algorithms.sac_helpers import sac_train, SAC_init_hparams
     from rreal.feature_extractors.mixed_feature_extractor import MixedFeatureExtractorInitArgs
@@ -14,6 +15,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
     debug_level = 1
     mode = args["mode"].lower()
+    kyon_gripper_type = "parallel" # "revolute"/"parallel", see gripper_type in get_kyon_args
     step_length_sec = 40/1024  # use multiples of 1/1024 to keep it representable in binary (so we can step precisely)
     max_steps_per_episode=150 #int(ep_duration_sec/step_length_sec)
 
@@ -28,6 +30,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         train_envs = 8
     else:
         raise RuntimeError(f"Unexpected algo '{algo}'")
+    if args["envs"] is not None:
+        train_envs = args["envs"]
     
     if mode == "pybullet":
         env_device = th.device("cpu",0)
@@ -64,7 +68,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_joint_power_weight" :           0.0,
         "reward_joint_actacc_weight" :          0.0,
         "reward_joint_actdiff_weight" :         0.1,
-        "reward_joint_torque_weight" :          0.001, 
+        "reward_joint_torque_weight" :          0.0, #0.001, 
         "reward_joint_position_limit_weight" :  0.0,
         "reward_joint_position_weight" :        4.0,
         "reward_object_pose_weight" :           2.0,
@@ -179,14 +183,24 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "playground_style_reward" : False,
         "extrinsics_only_privileged" : False,
         "posref_err_history_length" : 0,
-        # "mjx_geom_overrides" : {
-        #     "cube" : {"friction" : [2.0,0.001,0.0005]}
-        # },
+        # Torsional friction (condim 4) between the gripper jaws and the cube. Geoms are named
+        # <model>#<urdf collision name>, and the values must have the exact type of the geom's field.
+        "mjx_geom_overrides" : {
+            geom : {"condim" : 4, "friction" : np.array([1.0, 0.03, 0.0001])} # sliding, torsional, rolling
+            for geom in ["cube#collision"]
+                        + ([f"kyon#dagana_1_{part}_collision" for part in ("base_jaw", "claw_jaw")
+                                                                             # only the revolute gripper has the tip cylinders
+                                                                             + (("base_tip", "claw_tip") if kyon_gripper_type == "revolute" else ())]
+                           if args["robot"]=="kyon" else [])
+        },
         "mjx_opt_preset" : "mujoco_default",
         # Overflow warnings not to print, as a bitwise or of mujoco_warp's OverflowType values, e.g. ITERATIONS
         # is 1<<9 and LS_ITERATIONS 1<<10. Do not import it here: mujoco must load after adarl sets MUJOCO_GL
         "mjx_warp_disabled_overflow_warnings" : 0,
-        "mjx_opt_override" : {"impratio" : 1.0,
+        # Elliptic friction cone (mjCONE_ELLIPTIC) with friction stiffer than the normal force: the
+        # pyramidal cone lets the held cube creep out of the gripper. These apply to every contact.
+        "mjx_opt_override" : {"cone" : 1,
+                            #   "impratio" : 10.0,
                             #   "ccd_iterations" : 50
                               },
         "robot_options" : {
@@ -194,7 +208,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
             "ctrl_legs" : True,
             # The observation camera attaches to the front-down ZED's left imager frame, which only
             # exists when the head cameras are part of the model.
-            "spawn_zed_cameras" : True
+            "spawn_zed_cameras" : True,
+            "gripper_type" : kyon_gripper_type
         },
         "mjx_warp_nccdmax" : 20,
         "observe_camera" : obs_cam,
@@ -315,6 +330,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                             # #  eval_conf_video_jump_feasible
                         ]
     if algo.lower() in ["sac", "sac_128env"]:
+        buffer_eps = args["buffer_eps"] if args["buffer_eps"] is not None else 10
+        buffer_size = train_envs*buffer_eps*max_steps_per_episode
         sac_train(  seed,
                     folderName,
                     run_id,
@@ -327,7 +344,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                         actor_mean_bounds_ratio = 0.9,
                         actor_observation_filter=["base.vec", "base.camera"],
                         batch_size=16384,
-                        buffer_size=10*1024*500,
+                        buffer_size=buffer_size,
                         critic_observation_filter=["privileged.vec"],
                         gamma=0.99,
                         grad_steps=80,
@@ -652,6 +669,9 @@ if __name__ == "__main__":
     ap.add_argument("--robot", default="kyon", type=str, help="Robot to be used ('centauro'/'franka')")
     ap.add_argument("--no-wandb", default=False, action='store_true', help="Disable Weight&Biases")
     ap.add_argument("--no-obs-cam", default=False, action='store_true', help="Do not use observation camera")
+    ap.add_argument("--envs", default=None, type=int, help="Number of environments to use")
+    ap.add_argument("--buffer-eps", default=None, type=int, help="Number of vectorized episodes to store in the SAC replay buffer (size = num_envs * buffer_eps * ep_len)")
+
 
     ap.set_defaults(feature=True)
     args = vars(ap.parse_args())

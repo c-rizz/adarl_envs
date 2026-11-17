@@ -222,6 +222,16 @@ class GrapVecEnvInitArgs():
     """Reward for closing the gripper while it is touching the object (gated on gripper-object
     contact). 0.0 disables it. Differently from reward_gripper_close_weight this does not reward
     closing next to the object, and it does not drop when the object blocks the claw."""
+    reward_object_lift_weight : float = 0.0
+    """Reward for the object being lifted: how much higher its center is than when it rests upright on the
+    surface it lies on (the table, or the ground without one), over reward_object_lift_height and capped
+    at 1. 0.0 disables it."""
+    reward_object_lift_height : float = 0.02
+    """Lift, in meters, at which reward_object_lift_weight reaches its maximum."""
+    reward_manipulator_ground_contact_weight : float = 0.0
+    """Penalty for any of the manipulator links (manipulator_all_links) touching the ground: -1 while at
+    least one does, 0 otherwise. 0.0 disables it. Needs gripper_ground_collision, without which the
+    links pass through the ground and never touch it."""
     reward_joint_stand_position_weight : float = 0.0
     """Reward for the controlled joints being at their homing position, only in the blind episodes (see
     blind_episodes_ratio): without seeing the object, the arm should stay at home. It is exp(-m/0.05), with m
@@ -251,7 +261,7 @@ class GrapVecEnvInitArgs():
     """
     obs_camera_resolution : int = 64
     obs_camera_render_resolution : int = 64
-    manipulator_ground_collision : bool = True
+    gripper_ground_collision : bool = True
     
 
 @dataclass
@@ -265,6 +275,8 @@ class GraspAdapterData:
     current_feetbottom_linvel_angvel : th.Tensor
     feet_touching_ground : th.Tensor
     gripper_touching_object : th.Tensor
+    manipulator_touching_ground : th.Tensor
+    """One column per manipulator link, ordered as manipulator_all_links."""
     obs_gray_image : th.Tensor | None
     obs_depth_image : th.Tensor | None
     obs_unaltered_depth_image : th.Tensor | None
@@ -292,6 +304,7 @@ class GraspVecEnv(RobotVecEnv):
     STATE_FEET = "feet"
     STATE_GRIPPER = "gripper"
     STATE_GRIPPER_POINTS = "gripper_points"
+    STATE_OBJECT_LIFT = "object_lift"
     STATE_CAMERA = "camera"
     STATE_DEPTH = "depth"
     STATE_DEPTH_UNALTERED = "depth_unaltered"
@@ -364,6 +377,8 @@ class GraspVecEnv(RobotVecEnv):
         feet_linvel : th.Tensor
         gripper_close : th.Tensor
         gripper_grasp : th.Tensor
+        manipulator_ground_contact : th.Tensor
+        object_lift : th.Tensor
         joint_stand_position : th.Tensor
         joint_stand_velocity : th.Tensor
 
@@ -404,9 +419,12 @@ class GraspVecEnv(RobotVecEnv):
                                     "FEET_VEL_Y",
                                     "FEET_ON_GROUND"], start=0)
 
-    GRIPPER = IntEnum("GRIPPER", [  "OBJECT_CONTACT"], start=0)
+    GRIPPER = IntEnum("GRIPPER", [  "OBJECT_CONTACT",
+                                    "GROUND_CONTACT"], start=0)
 
     BLIND = IntEnum("BLIND", [      "BLIND"], start=0)
+
+    OBJECT_LIFT = IntEnum("OBJECT_LIFT", ["LIFT"], start=0)
 
     CAMERA_FIELDS = IntEnum("CAMERA_FIELDS",   ["IMAGE"], start=0)
 
@@ -562,6 +580,8 @@ class GraspVecEnv(RobotVecEnv):
                 feet_linvel = self._thtens(grasp_init_args.reward_feet_linvel_weight),
                 gripper_close = self._thtens(grasp_init_args.reward_gripper_close_weight),
                 gripper_grasp = self._thtens(grasp_init_args.reward_gripper_grasp_weight),
+                manipulator_ground_contact = self._thtens(grasp_init_args.reward_manipulator_ground_contact_weight),
+                object_lift = self._thtens(grasp_init_args.reward_object_lift_weight),
                 joint_stand_position = self._thtens(grasp_init_args.reward_joint_stand_position_weight),
                 joint_stand_velocity = self._thtens(grasp_init_args.reward_joint_stand_velocity_weight)
         )
@@ -588,9 +608,12 @@ class GraspVecEnv(RobotVecEnv):
         cube_colliding_links += self._grasping_conf.grasping_init_args.manipulator_all_links
         robot_init_args.enable_link_collisions.append((self._grasping_conf.grasping_init_args.target_object_link, cube_colliding_links))
         # The manipulator must not pass through the floor either
-        if self._grasping_conf.grasping_init_args.manipulator_ground_collision:
+        if self._grasping_conf.grasping_init_args.gripper_ground_collision:
             for link in self._grasping_conf.grasping_init_args.manipulator_all_links:
                 robot_init_args.enable_link_collisions.append((link, [robot_init_args.ground_link]))
+        elif grasp_init_args.reward_manipulator_ground_contact_weight != 0.0:
+            raise ValueError("reward_manipulator_ground_contact_weight needs gripper_ground_collision: without it the "
+                             "manipulator links pass through the ground and never touch it")
         # Enable physical collisions between each foot and the ground so the feet (e.g. the legs,
         # when spawned) rest on the floor instead of passing through it.
         for foot in grasp_init_args.feet_contact_links:
@@ -693,16 +716,20 @@ class GraspVecEnv(RobotVecEnv):
     def _build(self):
         # Monitored collision pairs must be registered before the scenario is built (super()._build()).
         # They provide the feet-vs-ground contact signal used to gate the feet-slip penalty.
-        # Gripper-vs-object contact drives the contact-gated grasping reward. These pairs are
-        # appended after the feet ones, so check_colliding_links() returns the feet columns first.
+        # Gripper-vs-object contact drives the contact-gated grasping reward, and manipulator-vs-ground
+        # contact the ground-contact penalty. check_colliding_links() returns their columns in this order:
+        # feet, gripper-object, manipulator-ground.
         self._num_feet_collision_pairs = len(self._grasping_conf.grasping_init_args.feet_contact_links)
         gripper_object_collision_pairs = [(self._grasping_conf.grasping_init_args.target_object_link, link)
                                           for link in self._grasping_conf.grasping_init_args.manipulator_all_links]
         self._num_gripper_collision_pairs = len(gripper_object_collision_pairs)
+        manipulator_ground_collision_pairs = [(link, self._configuration.init_args.ground_link)
+                                              for link in self._grasping_conf.grasping_init_args.manipulator_all_links]
         if isinstance(self._adapter, BaseVecSimulationAdapter):
             feet_ground_collision_pairs = [(foot, self._configuration.init_args.ground_link)
                                            for foot in self._grasping_conf.grasping_init_args.feet_contact_links]
-            self._adapter.set_monitored_collision_pairs(feet_ground_collision_pairs + gripper_object_collision_pairs)
+            self._adapter.set_monitored_collision_pairs(feet_ground_collision_pairs + gripper_object_collision_pairs
+                                                        + manipulator_ground_collision_pairs)
         super()._build()
         # Resolve the gripper joints into their column in STATE_ROBOT (ordered as joints_agent_controlled).
         controlled_joints = [tuple(j) for j in self._configuration.joints_agent_controlled]
@@ -901,7 +928,8 @@ class GraspVecEnv(RobotVecEnv):
                                               dtype=self._obs_dtype,
                                               th_device=self._th_device,
                                               field_size=(num_gripper_pairs,),
-                                              fields_minmax={ self.GRIPPER.OBJECT_CONTACT: [0, 1]},
+                                              fields_minmax={ self.GRIPPER.OBJECT_CONTACT: [0, 1],
+                                                              self.GRIPPER.GROUND_CONTACT: [0, 1]},
                                               vec_size=adapter.vec_size(),
                                               history_length=1,
                                               observation_definitions={
@@ -913,7 +941,7 @@ class GraspVecEnv(RobotVecEnv):
                                                         obs_history_length=1,
                                                         observable_fields=None,
                                                         observable_subfields=None)})
-        # Gripper-object contact only drives the grasping reward, so it is not observed.
+        # Gripper-object and manipulator-ground contacts only drive rewards, so they are not observed.
         self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_GRIPPER,
                                                              gripper_state_helper,
                                                              obs_defs={"base":{"observable":False,"concatenate":False,"noise":None},
@@ -942,6 +970,30 @@ class GraspVecEnv(RobotVecEnv):
                                                         observable_subfields=None)})
         self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_GRIPPER_POINTS,
                                                              gripper_points_state_helper,
+                                                             obs_defs={"base":{"observable":False,"concatenate":False,"noise":None},
+                                                                       "privileged":{"observable":False,"concatenate":False,"noise":None}})
+
+        # How much higher the object's center is than when it rests on its surface. It depends on the episode's
+        # table height and object size, so it is computed with the state rather than in the reward, where
+        # at the end of an episode the configuration may already be the next one's. Only drives a reward.
+        object_lift_state_helper = ThBoxStateHelper( field_names=[e for e in self.OBJECT_LIFT],
+                                              dtype=self._obs_dtype,
+                                              th_device=self._th_device,
+                                              field_size=(1,),
+                                              fields_minmax={self.OBJECT_LIFT.LIFT : [-10, 10]},
+                                              vec_size=adapter.vec_size(),
+                                              history_length=1,
+                                              observation_definitions={
+                                                "base": ThBoxStateHelper.SimpleObsDef(
+                                                        obs_history_length=1,
+                                                        observable_fields=None,
+                                                        observable_subfields=None),
+                                                "privileged": ThBoxStateHelper.SimpleObsDef(
+                                                        obs_history_length=1,
+                                                        observable_fields=None,
+                                                        observable_subfields=None)})
+        self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_OBJECT_LIFT,
+                                                             object_lift_state_helper,
                                                              obs_defs={"base":{"observable":False,"concatenate":False,"noise":None},
                                                                        "privileged":{"observable":False,"concatenate":False,"noise":None}})
         
@@ -1245,12 +1297,15 @@ class GraspVecEnv(RobotVecEnv):
         # Feet-vs-ground contact, used to gate the feet-slip penalty. check_colliding_links returns one column
         # per monitored pair, ordered as feet_contact_links, which must align 1:1 with feet_bottom_links.
         if isinstance(self._adapter, BaseVecSimulationAdapter):
-            collisions = self._adapter.check_colliding_links() # (vec_size, nfeet+ngripperpairs)
+            collisions = self._adapter.check_colliding_links() # (vec_size, nfeet+ngripperpairs+ngripperpairs)
+            gripper_pairs_end = self._num_feet_collision_pairs+self._num_gripper_collision_pairs
             feet_touching_ground = collisions[:, :self._num_feet_collision_pairs]
-            gripper_touching_object = collisions[:, self._num_feet_collision_pairs:]
+            gripper_touching_object = collisions[:, self._num_feet_collision_pairs:gripper_pairs_end]
+            manipulator_touching_ground = collisions[:, gripper_pairs_end:]
         else:
             feet_touching_ground = self._thzeros((self.num_envs, self._num_feet_collision_pairs))
             gripper_touching_object = self._thzeros((self.num_envs, self._num_gripper_collision_pairs))
+            manipulator_touching_ground = self._thzeros((self.num_envs, self._num_gripper_collision_pairs))
         # ggLog.info(f"feet_touching_ground = {feet_touching_ground}")
         # ggLog.info(f"current_feetbottom_linvel_angvel = {current_feetbottom_linvel_angvel}")
 
@@ -1329,6 +1384,7 @@ class GraspVecEnv(RobotVecEnv):
                                 current_feetbottom_linvel_angvel = current_feetbottom_linvel_angvel,
                                 feet_touching_ground = feet_touching_ground,
                                 gripper_touching_object = gripper_touching_object,
+                                manipulator_touching_ground = manipulator_touching_ground,
                                 obs_gray_image = obs_gray_image,
                                 obs_depth_image = obs_depth_image,
                                 obs_unaltered_depth_image = obs_unaltered_depth_image,
@@ -1344,6 +1400,7 @@ class GraspVecEnv(RobotVecEnv):
         current_feetbottom_linvel_angvel  = adapter_data.current_feetbottom_linvel_angvel
         feet_touching_ground              = adapter_data.feet_touching_ground
         gripper_touching_object           = adapter_data.gripper_touching_object
+        manipulator_touching_ground       = adapter_data.manipulator_touching_ground
         obs_gray_image                    = adapter_data.obs_gray_image
         obs_depth_image                   = adapter_data.obs_depth_image
         new_inst_state = super()._get_new_instantaneous_state(super_adapter_data)
@@ -1414,6 +1471,7 @@ class GraspVecEnv(RobotVecEnv):
                                              conj_body_quat.unsqueeze(1).expand(vec_size, num_gripper_points, 4).reshape(-1,4)
                                              ).view(vec_size, num_gripper_points, 3)
         new_inst_state[self.STATE_GRIPPER_POINTS] = {p : gripper_points_body[:,p].expand(self.num_envs,3) for p in self.GRIPPER_POINTS}
+        new_inst_state[self.STATE_OBJECT_LIFT] = {self.OBJECT_LIFT.LIFT : self._object_lift(current_object_pose).view(self.num_envs,1).to(self._obs_dtype)}
 
         new_grasping_velocities = {self.GRASPING_VELOCITIES.OBJECT_LINVEL: current_object_linvel_angvel[:, :3].expand(self.num_envs,3),
                                    self.GRASPING_VELOCITIES.OBJECT_ANGVEL: current_object_linvel_angvel[:, 3:6].expand(self.num_envs,3),
@@ -1428,7 +1486,9 @@ class GraspVecEnv(RobotVecEnv):
                                            self.FEET.FEET_VEL_Y:     feet_linvel_xy[:, :, 1].expand(self.num_envs, -1),
                                            self.FEET.FEET_ON_GROUND: feet_touching_ground.to(self._obs_dtype).expand(self.num_envs, -1)}
         new_inst_state[self.STATE_GRIPPER] = {self.GRIPPER.OBJECT_CONTACT:
-                                              gripper_touching_object.to(self._obs_dtype).expand(self.num_envs, -1)}
+                                              gripper_touching_object.to(self._obs_dtype).expand(self.num_envs, -1),
+                                              self.GRIPPER.GROUND_CONTACT:
+                                              manipulator_touching_ground.to(self._obs_dtype).expand(self.num_envs, -1)}
 
         if obs_gray_image is not None:
             new_inst_state[self.STATE_CAMERA] = {self.CAMERA_FIELDS.IMAGE: obs_gray_image}
@@ -1569,7 +1629,7 @@ class GraspVecEnv(RobotVecEnv):
                                                  bell_width_b=0.03,
                                                  bell_b_weight=0.25)
         reward_object_pose = double_bell_reward(obj2goal_dist,
-                                                 bell_width_a=0.4,
+                                                 bell_width_a=0.6,
                                                  bell_width_b=0.1,
                                                  bell_b_weight=0.8)
 
@@ -1592,6 +1652,13 @@ class GraspVecEnv(RobotVecEnv):
         else:
             reward_gripper_close = th.zeros_like(obj2hand_dist_raw)
             reward_gripper_grasp = th.zeros_like(obj2hand_dist_raw)
+
+        # ---- Manipulator on the ground ----
+        reward_manipulator_ground_contact = -state[self.STATE_GRIPPER][:,0,self.GRIPPER.GROUND_CONTACT].amax(dim=1)
+
+        # ---- Object lifted ----
+        object_lift = state[self.STATE_OBJECT_LIFT][:,0,self.OBJECT_LIFT.LIFT,0]
+        reward_object_lift = (object_lift/self._grasping_conf.grasping_init_args.reward_object_lift_height).clamp(0.0, 1.0)
 
         record_time("GraspVecEnv.compute_rewards: grasping rewards")
         # ------------------ BODY POSTURE REWARDS ----------------
@@ -1640,6 +1707,7 @@ class GraspVecEnv(RobotVecEnv):
             reward_gripper_pose = th.zeros_like(reward_gripper_pose)
             reward_gripper_close = th.zeros_like(reward_gripper_close)
             reward_gripper_grasp = th.zeros_like(reward_gripper_grasp)
+            reward_object_lift = th.zeros_like(reward_object_lift)
         if self._grasping_conf.grasping_init_args.blind_episodes_ratio > 0:
             # Read from the state: at the end of an episode the configuration may already be the next one's
             sighted = 1-state[self.STATE_BLIND][:,0,self.BLIND.BLIND,0]
@@ -1647,6 +1715,7 @@ class GraspVecEnv(RobotVecEnv):
             reward_gripper_pose = reward_gripper_pose*sighted
             reward_gripper_close = reward_gripper_close*sighted
             reward_gripper_grasp = reward_gripper_grasp*sighted
+            reward_object_lift = reward_object_lift*sighted
 
         # ---- Standing still, in the blind episodes ----
         if self._grasping_conf.grasping_init_args.blind_episodes_ratio > 0:
@@ -1675,6 +1744,8 @@ class GraspVecEnv(RobotVecEnv):
             feet_linvel = reward_feet_linvel,
             gripper_close = reward_gripper_close,
             gripper_grasp = reward_gripper_grasp,
+            manipulator_ground_contact = reward_manipulator_ground_contact,
+            object_lift = reward_object_lift,
             joint_stand_position = reward_stand_position,
             joint_stand_velocity = reward_stand_velocity
         )
@@ -1889,6 +1960,24 @@ class GraspVecEnv(RobotVecEnv):
     @override
     def are_states_terminal(self, states) -> th.Tensor:
         return super().are_states_terminal(states)
+
+    def _object_lift(self, object_pose_xyz_xyzw : th.Tensor) -> th.Tensor:
+        """How much higher the object's center is than when it rests upright on the surface it lies on (the
+        table, or the ground without one), shape (envs,). The object is a box of side _cube_base_size, scaled
+        as in this episode."""
+        half_height = self._cube_base_size/2*self._object_scales_xyz()[:,2]
+        if self._grasping_conf.grasping_init_args.spawn_table:
+            surface_z = self._grasping_episode_config.table_height
+        else:
+            surface_z = th.zeros_like(half_height)
+        return object_pose_xyz_xyzw[:,2] - (surface_z + half_height)
+
+    def _object_scales_xyz(self) -> th.Tensor:
+        """Per-env x, y, z factors the target object is scaled by in this episode, shape (envs, 3)."""
+        if not self._object_scaled:
+            return self._thones((self.num_envs, 3))
+        col = self._configuration.randomized_scale_links.index(self._grasping_conf.grasping_init_args.target_object_link)
+        return self._link_scales_xyz()[:, col, :]
 
     def _obj2hand_distance(self, state) -> th.Tensor:
         """Distance of the object from the gripper's points (see gripper_link_transforms): from the

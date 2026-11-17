@@ -75,6 +75,9 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_gripper_pose_weight" :          1.0,
         "reward_gripper_close_weight" :         0.5, # close the gripper near the object
         "reward_gripper_grasp_weight" :         0.0, # close the gripper *on* the object (contact-gated)
+        "reward_manipulator_ground_contact_weight" : 1.0, # penalty while a manipulator link touches the ground
+        "reward_object_lift_weight" :           1.0, # the object's center raised from rest, maxed at reward_object_lift_height
+        "reward_object_lift_height" :           0.02,
         "reward_joint_stand_position_weight" :  1.0, # only in the blind episodes
         "reward_joint_stand_velocity_weight" :  1.0, # only in the blind episodes
         "gripper_close_distance" :              0.05,
@@ -240,7 +243,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         # Also put in the privileged observation the grayscale image without the visual randomizations
         # (privileged.camera_unaltered); base.camera stays randomized.
         "privileged_unaltered_camera" : decode_unaltered_camera,
-        "safety_cooldown_halflife_sec" : 1.0
+        "safety_cooldown_halflife_sec" : 1.0,
+        "gripper_ground_collision"  : True
     }
     video_eval_env_builder_args = copy.deepcopy(env_builder_args)
     video_eval_env_builder_args["enable_rendering"] = True

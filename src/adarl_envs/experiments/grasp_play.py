@@ -51,8 +51,9 @@ def build_fixed_policy(env, scale : float = 0.0, device : th.device = th.device(
 def build_sin_policy(env, scale : float = 1.0, device = th.device("cpu")):
     home_action = get_home_action(env, device)
     action_len = len(home_action)
-    act_range = th.ones((action_len,), device=device)
-    return SinPolicy(  act_scale=act_range*scale,
+    actscale = th.ones((action_len,), device=device)*scale
+    actscale[:6]*=0.25
+    return SinPolicy(  act_scale=actscale,
                         act_offset=home_action,
                         act_speed=th.as_tensor([0.8], device = device),
                         action_size=action_len,
@@ -198,7 +199,13 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "observe_object_pose" : not obs_cam,
         "observe_initial_object_pose" : False,
         # On the robot the object pose is not known: without the camera the policy observes the placeholder
-        "allow_object_pose_placeholder" : True,
+        "allow_object_pose_placeholder" : not obs_cam,
+        # On the robot the object pose comes from simpleposes (--simpleposes-url), relative to the main body, the
+        # gripper pose from forward kinematics, and there are no link velocities: without the camera the policy
+        # observes the object velocity, which is then zero
+        "object_pose_from_adapter" : True,
+        "link_velocities_from_adapter" : not realworld,
+        "allow_link_velocity_placeholder" : realworld and not obs_cam,
         "noise_action_delay_mustd_std" : (0.008, 0.005*n, 0.0025*n),
         "noise_action_mustd" : (0.0, 0.0),
         "observe_actor_safety_state" : False,
@@ -276,11 +283,11 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "minimal_infos" : True,
         "playground_style_reward" : False,
         "extrinsics_only_privileged" : False,
-        "posref_err_history_length" : 0,
+        "posref_err_history_length" : 3,
         # "mjx_geom_overrides" : {
         #     "cube" : {"friction" : [2.0,0.001,0.0005]}
         # },
-        "mjx_opt_preset" : "slow",
+        "mjx_opt_preset" : "mujoco_default",
         "mjx_opt_override" : {"impratio" : 1.0,
                             #   "ccd_iterations" : 50
                               },
@@ -302,7 +309,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "obs_camera_crop" : 1.0,
         "camera_hide_robot" : False,
         # The real camera produces the stereo artifacts itself: only the simulation adds them.
-        "stereo_degradation_ratio" : 0.0 if realworld else 1.0,
+        "stereo_degradation_ratio" : 0.0,
         # As in training: depth nearer than it is invalid (0), farther depth is kept at the maximum,
         # the real camera's too.
         "depth_range_m" : (0.2, 0.7),
@@ -367,6 +374,9 @@ def grasp_builder_and_args(args : dict[str,Any]):
         if obs_cam and args["camzmq_url"] is None:
             raise ValueError("--mode xbot-zmq observes the camera, so it needs --camzmq-url, the metadata "
                              "endpoint of the camzmq publisher (e.g. tcp://<camera-host>:5700)")
+        if env_builder_args["object_pose_from_adapter"] and args["simpleposes_url"] is None:
+            raise ValueError("--mode xbot-zmq takes the object pose from the adapter, so it needs --simpleposes-url, "
+                             "the endpoint of the simpleposes publisher (e.g. tcp://<sim-host>:5800)")
         env_builder_args.update({
             "xbotzmq_remote_ip" : args["xbotzmq_remote_ip"],
             "xbotzmq_tcp_service_port" : args["xbotzmq_tcp_service_port"],
@@ -375,6 +385,8 @@ def grasp_builder_and_args(args : dict[str,Any]):
             "camzmq_url" : args["camzmq_url"],
             "camzmq_camera_names" : {"head_camera" : args["camzmq_camera"]},
             "camzmq_max_frame_age_sec" : args["camzmq_max_frame_age"],
+            "simpleposes_url" : args["simpleposes_url"],
+            "simpleposes_max_pose_age_sec" : args["simpleposes_max_age"],
             "ignore_camera_fov_mismatch" : args["ignore_camera_fov_mismatch"],
         })
     return centgrasp_singleenv_builder, env_builder_args, step_length_sec
@@ -452,7 +464,7 @@ def play(seed, folderName, run_id, args,
     elif control_mode=="random":
         model = build_rand_policy(env=env, scale=1.0, device = env_device)
     elif control_mode == "sine":
-        model = build_sin_policy(env, scale = 1.0, device = env_device)
+        model = build_sin_policy(env, scale = 0.25, device = env_device)
     elif control_mode == "manual":
         model = build_keyboard_policy(env, device = env_device)
     else:
@@ -697,6 +709,8 @@ if __name__ == "__main__":
     ap.add_argument("--camzmq-url", default=None, type=str, help="If in xbot-zmq mode, the metadata endpoint of the camzmq publisher, e.g. tcp://<camera-host>:5700")
     ap.add_argument("--camzmq-camera", default="zed", type=str, help="If in xbot-zmq mode, the camzmq name of the camera standing in for the observation camera")
     ap.add_argument("--camzmq-max-frame-age", default=0.25, type=float, help="If in xbot-zmq mode, refuse camera frames older than this many seconds")
+    ap.add_argument("--simpleposes-url", default=None, type=str, help="If in xbot-zmq mode, the endpoint of the simpleposes publisher of the object pose, relative to the robot's main body (e.g. xbot2_mujoco's --pose-link cube pelvis), e.g. tcp://<sim-host>:5800")
+    ap.add_argument("--simpleposes-max-age", default=0.25, type=float, help="If in xbot-zmq mode, refuse link poses older than this many seconds")
     ap.add_argument("--ignore-camera-fov-mismatch", default=False, action='store_true', help="If in xbot-zmq mode, only warn when the camera's field of view differs from the simulated one")
     ap.add_argument("--gamepad-addr", default="tcp://localhost:5666", type=str, help="joyzmq gamepad publisher address to connect to for interactive goal control")
     ap.add_argument("--no-obs-cam", default=False, action='store_true', help="Do not use observation camera")

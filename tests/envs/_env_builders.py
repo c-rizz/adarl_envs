@@ -92,7 +92,7 @@ def build_grasp_env(folder : str, reward_weights : dict[str, float]) -> BuiltEnv
     from adarl_envs.experiments.grasp_builder import runner_builder
     args = _capture_env_builder_args(solve_grasp_env.runFunction, sac_helpers, "sac_train",
                                      {"mode": "mujoco", "robot": "kyon", "algorithm": "sac",
-                                      "obs_cam": False, "no_wandb": True},
+                                      "no_obs_cam": True, "no_wandb": True, "envs": None, "buffer_eps": None},
                                      folder)
     _disable_mujoco_cpu_unsupported(args)
     args.update(reward_weights)

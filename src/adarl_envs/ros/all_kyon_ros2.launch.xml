@@ -33,7 +33,7 @@
   <arg name="scene_camera_roll" default="0.0"/>
   <arg name="scene_camera_pitch" default="0.785"/>
   <arg name="scene_camera_yaw" default="0.0"/>
-  <arg name="world" default=""/>
+  <arg name="world" default="$(find-pkg-share kyon_mujoco)/world/world.xml"/>
   <arg name="extra_xml_cmd" default=""/>
 
 

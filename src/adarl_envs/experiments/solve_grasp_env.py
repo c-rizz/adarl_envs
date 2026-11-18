@@ -15,7 +15,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
     debug_level = 1
     mode = args["mode"].lower()
-    kyon_gripper_type = "parallel" # "revolute"/"parallel", see gripper_type in get_kyon_args
+    kyon_gripper_type = "revolute" # "revolute"/"parallel", see gripper_type in get_kyon_args
     step_length_sec = 40/1024  # use multiples of 1/1024 to keep it representable in binary (so we can step precisely)
     max_steps_per_episode=150 #int(ep_duration_sec/step_length_sec)
 
@@ -76,7 +76,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_gripper_close_weight" :         0.5, # close the gripper near the object
         "reward_gripper_grasp_weight" :         0.0, # close the gripper *on* the object (contact-gated)
         "reward_manipulator_ground_contact_weight" : 1.0, # penalty while a manipulator link touches the ground
-        "reward_object_lift_weight" :           1.0, # the object's center raised from rest, maxed at reward_object_lift_height
+        "reward_object_lift_weight" :           0.25, # the object's center raised from rest, maxed at reward_object_lift_height
         "reward_object_lift_height" :           0.02,
         "reward_joint_stand_position_weight" :  1.0, # only in the blind episodes
         "reward_joint_stand_velocity_weight" :  1.0, # only in the blind episodes
@@ -141,9 +141,9 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "offset_envs_ep_starts" : False,
         "posref_safety_delta_check_dt" : 0.05 if args["robot"]=="kyon" else None, # as /xbot/hal/joint_safety/delta_check_dt in xbotcore_kyon_ros2.yaml
         "quiet" : False,
-        "randomized_dof_armature_ratios" :       ("uniform", [0.9*r,1.1*r]),
-        "randomized_dof_frictionloss_ratios":    ("uniform", [0.9*r,1.1*r]),
-        "randomized_dof_damping_ratios":         ("uniform", [0.9*r,1.1*r]),
+        "randomized_dof_armature_ratios" :       ("uniform", [0.7*r,1.3*r]),
+        "randomized_dof_frictionloss_ratios":    ("uniform", [0.7*r,1.3*r]),
+        "randomized_dof_damping_ratios":         ("uniform", [0.7*r,1.3*r]),
         "randomized_com_xyz_diff_distribution" : ("normal",([0.,0.,0.],[0.10*r,0.02*r,0.02*r])),
         "randomized_friction_slide_spin_roll_ratios" : ("uniform", ([0.8*r,0.8*r,0.8*r],[1.5*r,1.5*r,1.5*r])),
         "randomized_gains_damping_ratio_epstd"       : 0.2*r,
@@ -185,7 +185,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "minimal_infos" : True,
         "playground_style_reward" : False,
         "extrinsics_only_privileged" : False,
-        "posref_err_history_length" : 0,
+        "posref_err_history_length" : 3,
         # Torsional friction (condim 4) between the gripper jaws and the cube. Geoms are named
         # <model>#<urdf collision name>, and the values must have the exact type of the geom's field.
         "mjx_geom_overrides" : {

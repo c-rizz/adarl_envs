@@ -49,7 +49,8 @@ def _set_extrinsic(grasp, state, field, value : float):
 
 def test_rewards_on_the_reset_state_are_finite_and_complete(grasp):
     env = grasp.env
-    assert env._has_object_state, "the grasping terms are all zero without the object state"
+    assert env._object_pose_from_adapter and env._link_velocities_from_adapter, \
+        "the grasping and feet-slip terms are zero without the object pose and the link velocities"
     rews = sub_rewards(env, grasp.fresh_state())
     assert set(rews) == {f.name for f in dataclasses.fields(env.SubRewards)}
     assert all(math.isfinite(v) for v in rews.values()), rews

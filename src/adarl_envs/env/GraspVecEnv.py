@@ -99,6 +99,19 @@ class GrapVecEnvInitArgs():
     """Let observe_object_pose and observe_initial_object_pose stay on with an adapter that cannot report
     the object pose (a real robot): the observation then carries the placeholder pose, the middle of the
     manipulation area. Off, such a configuration raises."""
+    object_pose_from_adapter : bool = True
+    """Take the object pose from the adapter (getLinksPose()). Off, for adapters that cannot report it: the
+    object pose is the placeholder (see allow_object_pose_placeholder), and every object-derived reward is
+    zeroed. The gripper pose comes from the adapter when it reports the robot's body pose (a simulation),
+    from the robot's forward kinematics otherwise, or when this is off. Without the body pose, the object
+    pose is requested relative to the robot's main body link."""
+    link_velocities_from_adapter : bool = True
+    """Take the object, gripper and feet velocities from the adapter (getLinksState()). Off, for adapters that
+    cannot report them (a real robot): they are zero (see allow_link_velocity_placeholder), and the feet-slip
+    reward is zeroed."""
+    allow_link_velocity_placeholder : bool = False
+    """Let observe_object_pose, whose observation includes the object velocity, stay on without
+    link_velocities_from_adapter: the observation then carries zero velocities. Off, such a configuration raises."""
     obs_camera_model : str | None = None
     """Which real camera the observation camera stands for, as a name known to adarl.utils.depth_sim
     (e.g. "zedxmini4mm"). It sets the rendered field of view, and the sensor the stereo degradation
@@ -300,6 +313,7 @@ def _fov_deg(full_hfov_deg : float, extent_px : int, render_width_px : int) -> f
 
 class GraspVecEnv(RobotVecEnv):
     STATE_GRASPING = "grasp"
+    STATE_GRASPING_OBS = "grasp_obs"
     STATE_GRASPING_VELOCITIES = "grasp_velocities"
     STATE_FEET = "feet"
     STATE_GRIPPER = "gripper"
@@ -325,13 +339,15 @@ class GraspVecEnv(RobotVecEnv):
     """The GrapVecEnvInitArgs fields that only act on the camera images, ignored without observe_camera."""
 
     @property
-    def _has_object_state(self) -> bool:
-        """Whether the adapter can report the target object's pose and velocity.
+    def _object_pose_from_adapter(self) -> bool:
+        """Whether the object pose comes from the adapter (see GrapVecEnvInitArgs.object_pose_from_adapter)."""
+        return self._grasping_conf.grasping_init_args.object_pose_from_adapter
 
-        Only a simulation can: the object is not part of the robot's model, so on a real robot the
-        pose falls back to OBJECT_POSE_PLACEHOLDER and the velocity to zero.
-        """
-        return isinstance(self._adapter, BaseVecSimulationAdapter)
+    @property
+    def _link_velocities_from_adapter(self) -> bool:
+        """Whether the object, gripper and feet velocities come from the adapter
+        (see GrapVecEnvInitArgs.link_velocities_from_adapter)."""
+        return self._grasping_conf.grasping_init_args.link_velocities_from_adapter
 
     @dataclass
     class GraspingConfiguration:
@@ -408,6 +424,20 @@ class GraspVecEnv(RobotVecEnv):
                                     "ABS_OBJECT_POSE",
                                     "GRIPPER_POSE",
                                     "INITIAL_OBJ_POSE"
+                                    ], start=0)
+    # The observed part of the grasping poses. Orientations are given as the x and y axes of the frame,
+    # which unlike a quaternion are unique and continuous. The goal's orientation is not observed.
+    GRASPING_OBS = IntEnum(         "GRASPING_OBS", [
+                                    "GOAL_POS",
+                                    "OBJECT_POS",
+                                    "OBJECT_ROT_X",
+                                    "OBJECT_ROT_Y",
+                                    "INITIAL_OBJ_POS",
+                                    "INITIAL_OBJ_ROT_X",
+                                    "INITIAL_OBJ_ROT_Y",
+                                    "GRIPPER_POS",
+                                    "GRIPPER_ROT_X",
+                                    "GRIPPER_ROT_Y"
                                     ], start=0)
     GRASPING_VELOCITIES = IntEnum(  "GRASPING_VELOCITIES", [
                                     "OBJECT_LINVEL",
@@ -740,9 +770,10 @@ class GraspVecEnv(RobotVecEnv):
                                f"Agent-controlled joints are {controlled_joints}")
         self._gripper_joint_idxs = [controlled_joints.index(j) for j in gripper_joints]
         self._gripper_joint_idxs_th = th.as_tensor(self._gripper_joint_idxs, dtype=th.long, device=self._th_device)
-        # The object is a model of its own, which only a simulation holds: asking a real robot to
-        # monitor it would be asking for a link it does not have.
-        object_links = [self._grasping_conf.grasping_init_args.target_object_link] if self._has_object_state else []
+        # The object is a model of its own, which a real robot does not have: it is monitored only
+        # if the adapter is asked for its pose or its velocity.
+        object_links = ([self._grasping_conf.grasping_init_args.target_object_link]
+                        if self._object_pose_from_adapter or self._link_velocities_from_adapter else [])
         self._adapter.set_monitored_links(self._adapter.get_monitored_links() +
                                           object_links +
                                           self._grasping_conf.grasping_init_args.manipulator_tip_links + 
@@ -811,28 +842,26 @@ class GraspVecEnv(RobotVecEnv):
 
     def _build_state_helper(self, adapter : BaseVecJointImpedanceAdapter):
         super()._build_state_helper(adapter)
-        if not self._has_object_state:
-            init_args = self._grasping_conf.grasping_init_args
+        init_args = self._grasping_conf.grasping_init_args
+        if not self._object_pose_from_adapter:
             if ((init_args.observe_object_pose or init_args.observe_initial_object_pose)
                     and not init_args.allow_object_pose_placeholder):
                 raise ValueError(f"observe_object_pose={init_args.observe_object_pose} and "
                                  f"observe_initial_object_pose={init_args.observe_initial_object_pose}, but "
-                                 f"{type(self._adapter).__name__} cannot report the object pose, so the "
-                                 f"observation would carry the placeholder pose. Turn them off, or set "
-                                 f"allow_object_pose_placeholder.")
-            ggLog.warn("No object state available from this adapter: the object pose is a placeholder, its "
-                       "velocity is zero, and every object-derived reward is zeroed. The privileged "
+                                 f"object_pose_from_adapter is off, so the observation would carry the "
+                                 f"placeholder pose. Turn them off, or set allow_object_pose_placeholder.")
+            ggLog.warn("object_pose_from_adapter is off: the object pose is a placeholder, the gripper pose comes "
+                       "from forward kinematics, and every object-derived reward is zeroed. The privileged "
                        "observation group carries the placeholder and must not be used here.")
-        base_observable_fields=[ self.GRASPING_POSES.GOAL_POSE,
-                            self.GRASPING_POSES.GRIPPER_POSE]
-        if self._grasping_conf.grasping_init_args.observe_object_pose:
-            base_observable_fields.append(self.GRASPING_POSES.OBJECT_POSE)
-        if self._grasping_conf.grasping_init_args.observe_initial_object_pose:
-            base_observable_fields.append(self.GRASPING_POSES.INITIAL_OBJ_POSE)
-        privileged_observable_fields = [    self.GRASPING_POSES.GOAL_POSE,
-                                            self.GRASPING_POSES.GRIPPER_POSE,
-                                            self.GRASPING_POSES.OBJECT_POSE,
-                                            self.GRASPING_POSES.INITIAL_OBJ_POSE]
+        if not self._link_velocities_from_adapter:
+            if init_args.observe_object_pose and not init_args.allow_link_velocity_placeholder:
+                raise ValueError("observe_object_pose observes the object velocity too, but "
+                                 "link_velocities_from_adapter is off, so the observation would carry zero "
+                                 "velocities. Turn it off, or set allow_link_velocity_placeholder.")
+            ggLog.warn("link_velocities_from_adapter is off: the object, gripper and feet velocities are zero, and "
+                       "the feet-slip reward is zeroed. The privileged observation group carries the zero "
+                       "velocities and must not be used here.")
+        # The poses are kept here as position+quaternion for the rewards, and observed through STATE_GRASPING_OBS
         grasping_state_helper = ThBoxStateHelper( field_names=[e for e in self.GRASPING_POSES],
                                                     dtype=self._obs_dtype,
                                                     th_device=self._th_device,
@@ -848,24 +877,56 @@ class GraspVecEnv(RobotVecEnv):
                                                     observation_definitions={
                                                         "base": ThBoxStateHelper.SimpleObsDef(
                                                             obs_history_length=1,
-                                                            observable_fields=base_observable_fields,
+                                                            observable_fields=None,
                                                             observable_subfields=None),
                                                         "privileged": ThBoxStateHelper.SimpleObsDef(
                                                             obs_history_length=1,
-                                                            observable_fields=privileged_observable_fields,
+                                                            observable_fields=None,
                                                             observable_subfields=None),
                                                             })
         self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_GRASPING,
                                                             grasping_state_helper,
+                                                        obs_defs={"base":{"observable":False,"concatenate":False,"noise":None},
+                                                                  "privileged":{"observable":False,"concatenate":False,"noise":None}})
+
+        base_observable_fields = [  self.GRASPING_OBS.GOAL_POS,
+                                    self.GRASPING_OBS.GRIPPER_POS,
+                                    self.GRASPING_OBS.GRIPPER_ROT_X,
+                                    self.GRASPING_OBS.GRIPPER_ROT_Y]
+        if self._grasping_conf.grasping_init_args.observe_object_pose:
+            base_observable_fields += [ self.GRASPING_OBS.OBJECT_POS,
+                                        self.GRASPING_OBS.OBJECT_ROT_X,
+                                        self.GRASPING_OBS.OBJECT_ROT_Y]
+        if self._grasping_conf.grasping_init_args.observe_initial_object_pose:
+            base_observable_fields += [ self.GRASPING_OBS.INITIAL_OBJ_POS,
+                                        self.GRASPING_OBS.INITIAL_OBJ_ROT_X,
+                                        self.GRASPING_OBS.INITIAL_OBJ_ROT_Y]
+        grasping_obs_state_helper = ThBoxStateHelper( field_names=[e for e in self.GRASPING_OBS],
+                                                    dtype=self._obs_dtype,
+                                                    th_device=self._th_device,
+                                                    field_size=(3,),
+                                                    fields_minmax={f : ([-1, 1] if f.name.endswith(("_ROT_X", "_ROT_Y")) else [-10, 10])
+                                                                   for f in self.GRASPING_OBS},
+                                                    vec_size=adapter.vec_size(),
+                                                    history_length=1,
+                                                    observation_definitions={
+                                                        "base": ThBoxStateHelper.SimpleObsDef(
+                                                            obs_history_length=1,
+                                                            observable_fields=base_observable_fields,
+                                                            observable_subfields=None),
+                                                        "privileged": ThBoxStateHelper.SimpleObsDef(
+                                                            obs_history_length=1,
+                                                            observable_fields=[f for f in self.GRASPING_OBS],
+                                                            observable_subfields=None),
+                                                            })
+        self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_GRASPING_OBS,
+                                                            grasping_obs_state_helper,
                                                         obs_defs={"base":{"observable":True,"concatenate":True,"noise":None},
                                                                   "privileged":{"observable":True,"concatenate":True,"noise":None}})
 
         # The gripper velocities are not in the base group: only a simulation can report them, on a real
         # robot they are zero, as _get_adapter_data_raw does not have them.
         vel_base_observable_fields = []
-        if self._grasping_conf.grasping_init_args.observe_object_pose:
-            vel_base_observable_fields += [self.GRASPING_VELOCITIES.OBJECT_LINVEL,
-                                           self.GRASPING_VELOCITIES.OBJECT_ANGVEL]
         vel_privileged_observable_fields = [    self.GRASPING_VELOCITIES.OBJECT_LINVEL,
                                                 self.GRASPING_VELOCITIES.OBJECT_ANGVEL,
                                                 self.GRASPING_VELOCITIES.GRIPPER_LINVEL,
@@ -1114,7 +1175,7 @@ class GraspVecEnv(RobotVecEnv):
         self._visual_randomizations : dict[str, GraspVecEnv.VisualRandomization] = {}
         start = 0
         for name, (distribution, axes) in components.items():
-            if distribution is None or distr_is_constant(distribution) or not self._has_object_state:
+            if distribution is None or distr_is_constant(distribution) or not isinstance(self._adapter, BaseVecSimulationAdapter):
                 continue
             if name == "depth_scale" and not args.use_depth_cam:
                 raise ValueError(f"The {name} randomization needs use_depth_cam: there is no depth image to alter.")
@@ -1275,24 +1336,38 @@ class GraspVecEnv(RobotVecEnv):
         super_adapter_data =  super()._get_adapter_data_raw()
         num_gripper_links = len(self._grasping_conf.grasping_init_args.manipulator_tip_links)
         num_feet = len(self._grasping_conf.grasping_init_args.feet_bottom_links)
-        if self._has_object_state:
-            poses = self._adapter.getLinksState(self._obj_and_gripper_and_feetbottom_link_ids, use_com_pose=False)
-            # poses is ordered as [target_object] + manipulator_tip_links + feet_bottom_links (see _build)
-            feet_start = 1 + num_gripper_links
-            current_object_pose = poses[:,0, :7]
-            current_gripper_poses = poses[:,1:feet_start, :7]
-
-            current_object_linvel_angvel = poses[:,0, 7:13]
-            current_gripper_linvel_angvel = poses[:,1:feet_start, 7:13]
-            current_feetbottom_linvel_angvel = poses[:,feet_start:, 7:13]
+        # The links are ordered as [target_object] + manipulator_tip_links + feet_bottom_links (see _build),
+        # the object being monitored whenever its pose or its velocity comes from the adapter
+        link_ids = self._obj_and_gripper_and_feetbottom_link_ids
+        feet_start = 1 + num_gripper_links
+        links_state = None
+        if self._link_velocities_from_adapter:
+            links_state = self._adapter.getLinksState(link_ids, use_com_pose=False)
+            current_object_linvel_angvel = links_state[:,0, 7:13]
+            current_gripper_linvel_angvel = links_state[:,1:feet_start, 7:13]
+            current_feetbottom_linvel_angvel = links_state[:,feet_start:, 7:13]
         else:
-            # No simulation: the gripper comes from forward kinematics, the object does not exist,
-            # and link velocities are not measured (as in LocomotionVecEnv's feet fallback).
-            current_gripper_poses = self._gripper_poses_from_fk(super_adapter_data)
-            current_object_pose = self._thtens(self._obj_pose_placeholder).unsqueeze(0).expand(self.num_envs,7)
+            # Link velocities are not measured (as in LocomotionVecEnv's feet fallback)
             current_object_linvel_angvel = self._thzeros((self.num_envs, 6))
             current_gripper_linvel_angvel = self._thzeros((self.num_envs, num_gripper_links, 6))
             current_feetbottom_linvel_angvel = self._thzeros((self.num_envs, num_feet, 6))
+        if self._object_pose_from_adapter and super_adapter_data.vec_bodystates_13 is None:
+            # Without the body pose (a real robot) the poses are taken as already relative to the body (see
+            # _get_new_instantaneous_state): the gripper comes from forward kinematics, and only the object is
+            # asked to the adapter, in the main body frame, so that an adapter holding it in another frame
+            # refuses instead of passing a world pose as body-relative.
+            current_gripper_poses = self._gripper_poses_from_fk(super_adapter_data)
+            current_object_pose = self._adapter.getLinksPose(self._object_link_id, use_com_pose=False,
+                                                             reference_frame=self._configuration.main_body_link[1])[:,0]
+        elif self._object_pose_from_adapter:
+            poses = (links_state[..., :7] if links_state is not None
+                     else self._adapter.getLinksPose(link_ids, use_com_pose=False))
+            current_object_pose = poses[:,0]
+            current_gripper_poses = poses[:,1:feet_start]
+        else:
+            # The gripper comes from forward kinematics, and the object pose is the placeholder
+            current_gripper_poses = self._gripper_poses_from_fk(super_adapter_data)
+            current_object_pose = self._thtens(self._obj_pose_placeholder).unsqueeze(0).expand(self.num_envs,7)
 
         # Feet-vs-ground contact, used to gate the feet-slip penalty. check_colliding_links returns one column
         # per monitored pair, ordered as feet_contact_links, which must align 1:1 with feet_bottom_links.
@@ -1435,8 +1510,11 @@ class GraspVecEnv(RobotVecEnv):
         gripper_linvel = transformed_link_linvel.mean(dim=1)
         gripper_angvel = link_angvel.mean(dim=1)
 
-        current_object_pose = current_object_pose.clamp(min=self._thtens([float('-inf'), float('-inf'), 0.0, 
-                                                                          float('-inf'), float('-inf'), float('-inf'), float('-inf')]))
+        if super_adapter_data.vec_bodystates_13 is not None:
+            # The object cannot be below the ground. Only for world poses: body-relative ones (no body pose)
+            # have the object below the body, at a negative z.
+            current_object_pose = current_object_pose.clamp(min=self._thtens([float('-inf'), float('-inf'), 0.0,
+                                                                              float('-inf'), float('-inf'), float('-inf'), float('-inf')]))
 
         # ggLog.info(f"current_object_pose = {current_object_pose}")
         # ggLog.info(f"current_gripper_pose = {current_gripper_pose}")
@@ -1445,31 +1523,56 @@ class GraspVecEnv(RobotVecEnv):
         # the position is rotated into the body frame and the orientation is made relative to it.
         # vec_bodystates_13 (body pose+vel) comes from the base RobotVecEnv adapter data.
         # The same rigid transform is applied to all three, so the reward distances are unchanged.
+        def _pose_to_frame(pose_v7, frame_pose_v7):
+            conj_frame_quat = th_quat_conj(frame_pose_v7[:, 3:7])
+            pos_rel  = th_quat_rotate(pose_v7[:, :3] - frame_pose_v7[:, :3], conj_frame_quat)
+            quat_rel = quat_mul_xyzw(conj_frame_quat, pose_v7[:, 3:7])
+            return th.cat([pos_rel, quat_rel], dim=1)
         body_state_13 = super_adapter_data.vec_bodystates_13
         if body_state_13 is None:
-            # Adapters without a body pose (real robots) give poses that are already body-relative,
-            # so the change of frame is the identity.
-            body_pos = self._thzeros((self.num_envs,3))
-            conj_body_quat = self._unit_quaternion.unsqueeze(0).expand(self.num_envs,4)
+            # Adapters without a body pose (real robots) give the object and gripper poses already
+            # body-relative. The goal is sampled in the world frame as in simulation, so it is taken
+            # relative to the pose the body has there at the start of the episode.
+            goal_pose    = _pose_to_frame(self._grasping_episode_config.goal_object_pose,
+                                          self._current_episode_config.vec_body_pose_xyzxyzw)
+            object_pose  = current_object_pose
+            gripper_pose = current_gripper_pose
         else:
-            body_pos = body_state_13[:, :3]
-            conj_body_quat = th_quat_conj(body_state_13[:, 3:7])
-        def _pose_to_body_frame(pose_v7):
-            pos_body  = th_quat_rotate(pose_v7[:, :3] - body_pos, conj_body_quat)
-            quat_body = quat_mul_xyzw(conj_body_quat, pose_v7[:, 3:7])
-            return th.cat([pos_body, quat_body], dim=1)
-        goal_pose    = _pose_to_body_frame(self._grasping_episode_config.goal_object_pose)
-        object_pose  = _pose_to_body_frame(current_object_pose)
-        gripper_pose = _pose_to_body_frame(current_gripper_pose)
+            body_pose = body_state_13[:, :7]
+            goal_pose    = _pose_to_frame(self._grasping_episode_config.goal_object_pose, body_pose)
+            object_pose  = _pose_to_frame(current_object_pose, body_pose)
+            gripper_pose = _pose_to_frame(current_gripper_pose, body_pose)
         new_grasping_state = {self.GRASPING_POSES.GOAL_POSE   : goal_pose.expand(self.num_envs,7),
                               self.GRASPING_POSES.OBJECT_POSE : object_pose.expand(self.num_envs,7),
                               self.GRASPING_POSES.ABS_OBJECT_POSE : current_object_pose.expand(self.num_envs,7),
                               self.GRASPING_POSES.INITIAL_OBJ_POSE : self._grasping_episode_config.initial_object_pose.expand(self.num_envs,7),
                               self.GRASPING_POSES.GRIPPER_POSE : gripper_pose.expand(self.num_envs,7)}
         new_inst_state[self.STATE_GRASPING] = new_grasping_state
-        gripper_points_body = th_quat_rotate((gripper_points - body_pos.unsqueeze(1)).reshape(-1,3),
-                                             conj_body_quat.unsqueeze(1).expand(vec_size, num_gripper_points, 4).reshape(-1,4)
-                                             ).view(vec_size, num_gripper_points, 3)
+        x_axis = self._thtens([1.0, 0.0, 0.0]).expand(self.num_envs, 3)
+        y_axis = self._thtens([0.0, 1.0, 0.0]).expand(self.num_envs, 3)
+        def _rot_axes(quat_xyzw):
+            quat_xyzw = quat_xyzw.expand(self.num_envs, 4)
+            return th_quat_rotate(x_axis, quat_xyzw), th_quat_rotate(y_axis, quat_xyzw)
+        object_rot_x, object_rot_y = _rot_axes(object_pose[:, 3:7])
+        initial_obj_pose = self._grasping_episode_config.initial_object_pose.expand(self.num_envs,7)
+        initial_obj_rot_x, initial_obj_rot_y = _rot_axes(initial_obj_pose[:, 3:7])
+        gripper_rot_x, gripper_rot_y = _rot_axes(gripper_pose[:, 3:7])
+        new_inst_state[self.STATE_GRASPING_OBS] = {self.GRASPING_OBS.GOAL_POS          : goal_pose[:, :3].expand(self.num_envs,3),
+                                                   self.GRASPING_OBS.OBJECT_POS        : object_pose[:, :3].expand(self.num_envs,3),
+                                                   self.GRASPING_OBS.OBJECT_ROT_X      : object_rot_x,
+                                                   self.GRASPING_OBS.OBJECT_ROT_Y      : object_rot_y,
+                                                   self.GRASPING_OBS.INITIAL_OBJ_POS   : initial_obj_pose[:, :3],
+                                                   self.GRASPING_OBS.INITIAL_OBJ_ROT_X : initial_obj_rot_x,
+                                                   self.GRASPING_OBS.INITIAL_OBJ_ROT_Y : initial_obj_rot_y,
+                                                   self.GRASPING_OBS.GRIPPER_POS       : gripper_pose[:, :3].expand(self.num_envs,3),
+                                                   self.GRASPING_OBS.GRIPPER_ROT_X     : gripper_rot_x,
+                                                   self.GRASPING_OBS.GRIPPER_ROT_Y     : gripper_rot_y}
+        if body_state_13 is None:
+            gripper_points_body = gripper_points # already body-relative, as the gripper pose
+        else:
+            gripper_points_body = th_quat_rotate((gripper_points - body_state_13[:, :3].unsqueeze(1)).reshape(-1,3),
+                                                 th_quat_conj(body_state_13[:, 3:7]).unsqueeze(1).expand(vec_size, num_gripper_points, 4).reshape(-1,4)
+                                                 ).view(vec_size, num_gripper_points, 3)
         new_inst_state[self.STATE_GRIPPER_POINTS] = {p : gripper_points_body[:,p].expand(self.num_envs,3) for p in self.GRIPPER_POINTS}
         new_inst_state[self.STATE_OBJECT_LIFT] = {self.OBJECT_LIFT.LIFT : self._object_lift(current_object_pose).view(self.num_envs,1).to(self._obs_dtype)}
 
@@ -1700,7 +1803,10 @@ class GraspVecEnv(RobotVecEnv):
         record_time("GraspVecEnv.compute_rewards: body posture rewards: feet sliding")
 
 
-        if not self._has_object_state:
+        if not self._link_velocities_from_adapter:
+            # The feet velocities are zero here, which would score as feet that never slide
+            reward_feet_linvel = th.zeros_like(reward_feet_linvel)
+        if not self._object_pose_from_adapter:
             # Every one of these is a function of the object pose, which is OBJECT_POSE_PLACEHOLDER
             # here: zero is honest, a plausible-looking number is not.
             reward_object_pose = th.zeros_like(reward_object_pose)
@@ -1839,7 +1945,7 @@ class GraspVecEnv(RobotVecEnv):
 
         if self._configuration.init_args.verbose_infos:
             statenorm = self._state_helper.normalize(state)
-            for substate in [self.STATE_GRASPING]:
+            for substate in [self.STATE_GRASPING, self.STATE_GRASPING_OBS]:
                 i["state_"+substate] = self._state_helper.sub_helpers[substate].flatten(state[substate])
                 i["statenorm_"+substate] = self._state_helper.sub_helpers[substate].flatten(statenorm[substate])
                 # Would make sense to put the labels in the info_space definition, maybe make an info_helper?

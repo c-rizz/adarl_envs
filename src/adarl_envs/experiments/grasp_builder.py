@@ -143,7 +143,12 @@ def runner_builder(seed,
                                                              # render resolution: the crop and resize happen here.
                                                              camzmq_url = env_builder_args.get("camzmq_url"),
                                                              camzmq_camera_names = env_builder_args.get("camzmq_camera_names"),
-                                                             max_frame_age_sec = env_builder_args.get("camzmq_max_frame_age_sec", 0.25)),
+                                                             max_frame_age_sec = env_builder_args.get("camzmq_max_frame_age_sec", 0.25),
+                                                             # The object pose comes from a simpleposes publisher (e.g.
+                                                             # xbot2_mujoco's --pose-link), relative to the main body.
+                                                             simpleposes_url = env_builder_args.get("simpleposes_url"),
+                                                             simpleposes_link_names = env_builder_args.get("simpleposes_link_names"),
+                                                             max_pose_age_sec = env_builder_args.get("simpleposes_max_pose_age_sec", 0.25)),
                                     vec_size = 1,
                                     th_device = th_device)
     elif mode == "mujoco":
@@ -358,6 +363,9 @@ def runner_builder(seed,
                                                 observe_object_pose=env_builder_args.pop("observe_object_pose"),
                                                 observe_initial_object_pose=env_builder_args.pop("observe_initial_object_pose"),
                                                 allow_object_pose_placeholder=env_builder_args.pop("allow_object_pose_placeholder", False),
+                                                object_pose_from_adapter=env_builder_args.pop("object_pose_from_adapter", True),
+                                                link_velocities_from_adapter=env_builder_args.pop("link_velocities_from_adapter", True),
+                                                allow_link_velocity_placeholder=env_builder_args.pop("allow_link_velocity_placeholder", False),
                                                 manipulator_all_links=env_builder_args.pop("manipulator_links"),
                                                 gripper_link_transforms=env_builder_args.pop("gripper_link_transforms"),
                                                 table_height=env_builder_args.pop("table_height"),
@@ -703,7 +711,7 @@ def get_kyon_args(robot_options : dict = {}):
     *and* collision geometry, which the macro gives no way to separate."""
     rname = "kyon"
     ctrl_arm = robot_options.get("ctrl_arm", "left")
-    spawn_legs = robot_options.get("spawn_legs", False)
+    spawn_legs = robot_options.get("spawn_legs", True)
     ctrl_legs = robot_options.get("ctrl_legs", False)
     spawn_zed_cameras = robot_options.get("spawn_zed_cameras", False)
     # "revolute": the dagana's claw swings about the clamp joint, which is in radians.
@@ -803,6 +811,13 @@ def get_kyon_args(robot_options : dict = {}):
                     ('kyon', 'contact_2'),
                     ('kyon', 'contact_3'),
                     ('kyon', 'contact_4')]
+    # feet_links  = [ ('kyon', 'knee_pitch_1_link'),
+    #                 ('kyon', 'knee_pitch_2_link'),
+    #                 ('kyon', 'knee_pitch_3_link'),
+    #                 ('kyon', 'knee_pitch_4_link')]
+    
+    
+    
     bool_to_xacro = {True : "true", False : "false"}
     # One call resolves every description this robot needs, and its result is already the dict that
     # xacro_extra_pkg_paths wants. The checkouts live in adarl_envs' own descriptions directory
@@ -824,6 +839,8 @@ def get_kyon_args(robot_options : dict = {}):
                                 "fixed_base_y" : 0.0,
                                 "fixed_base_z" : 0.45,
                                 "dagana_type" : gripper_type,
+                                "dagana_model" : "boxy",
+                                "parallel_dagana" : "false"
                                 # "visual_mesh_subfolder":""
                                 },
             "xacro_extra_pkg_paths" : descriptions,

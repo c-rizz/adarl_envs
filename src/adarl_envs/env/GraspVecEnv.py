@@ -253,6 +253,16 @@ class GrapVecEnvInitArgs():
     """Penalty on the velocity of the controlled joints, as LocomotionVecEnv's, only in the blind episodes."""
     gripper_close_distance : float = 0.025
     """Distance scale, in meters, of the smooth gate used by reward_gripper_close_weight."""
+    reward_object_pose_gate : Literal["hand", "lift"] | None = "hand"
+    """Gate applied to the object pose reward, so that it does not count for an object left in place. The goal
+    follows the body (see EpisodeGraspingConfiguration.goal_object_pose), so without it moving the body would
+    bring the goal onto the object.
+    "hand": a smooth gate on the object-gripper distance, with scale reward_object_pose_gate_distance.
+    "lift": the object's lift (see reward_object_lift_weight) over reward_object_lift_height, capped at 1. The
+    lowest goals are then raised by reward_object_lift_height, so that they can be reached with the gate open.
+    None disables the gate."""
+    reward_object_pose_gate_distance : float = 0.05
+    """Distance scale, in meters, of the "hand" reward_object_pose_gate."""
     gripper_closes_at_lower_limit : bool = True
     """Whether the gripper joints are closed at their lower control limit (and open at the upper
     one). Set to False for grippers with the opposite convention."""
@@ -412,6 +422,9 @@ class GraspVecEnv(RobotVecEnv):
     class EpisodeGraspingConfiguration:
         initial_object_pose : th.Tensor
         goal_object_pose : th.Tensor
+        """The goal in the body's heading frame: x and y relative to the body's horizontal position and
+        heading (the frame levelled with gravity), z as the absolute height. It follows the body, so
+        no absolute localization is needed to reach it."""
         table_height : th.Tensor
         blind : th.Tensor
         """1 in the blind episodes, 0 in the others, see blind_episodes_ratio."""
@@ -426,7 +439,8 @@ class GraspVecEnv(RobotVecEnv):
                                     "INITIAL_OBJ_POSE"
                                     ], start=0)
     # The observed part of the grasping poses. Orientations are given as the x and y axes of the frame,
-    # which unlike a quaternion are unique and continuous. The goal's orientation is not observed.
+    # which unlike a quaternion are unique and continuous. The goal's orientation is not observed, and its
+    # position is observed in the heading frame (see EpisodeGraspingConfiguration.goal_object_pose).
     GRASPING_OBS = IntEnum(         "GRASPING_OBS", [
                                     "GOAL_POS",
                                     "OBJECT_POS",
@@ -1531,15 +1545,17 @@ class GraspVecEnv(RobotVecEnv):
         body_state_13 = super_adapter_data.vec_bodystates_13
         if body_state_13 is None:
             # Adapters without a body pose (real robots) give the object and gripper poses already
-            # body-relative. The goal is sampled in the world frame as in simulation, so it is taken
-            # relative to the pose the body has there at the start of the episode.
-            goal_pose    = _pose_to_frame(self._grasping_episode_config.goal_object_pose,
-                                          self._current_episode_config.vec_body_pose_xyzxyzw)
+            # body-relative. The body-relative goal, used by the rewards, is then taken with the body at
+            # the pose it has at the start of the episode.
+            ep_body_pose = self._current_episode_config.vec_body_pose_xyzxyzw
+            goal_pose    = _pose_to_frame(self._goal_to_world(self._grasping_episode_config.goal_object_pose, ep_body_pose),
+                                          ep_body_pose)
             object_pose  = current_object_pose
             gripper_pose = current_gripper_pose
         else:
             body_pose = body_state_13[:, :7]
-            goal_pose    = _pose_to_frame(self._grasping_episode_config.goal_object_pose, body_pose)
+            goal_pose    = _pose_to_frame(self._goal_to_world(self._grasping_episode_config.goal_object_pose, body_pose),
+                                          body_pose)
             object_pose  = _pose_to_frame(current_object_pose, body_pose)
             gripper_pose = _pose_to_frame(current_gripper_pose, body_pose)
         new_grasping_state = {self.GRASPING_POSES.GOAL_POSE   : goal_pose.expand(self.num_envs,7),
@@ -1557,7 +1573,7 @@ class GraspVecEnv(RobotVecEnv):
         initial_obj_pose = self._grasping_episode_config.initial_object_pose.expand(self.num_envs,7)
         initial_obj_rot_x, initial_obj_rot_y = _rot_axes(initial_obj_pose[:, 3:7])
         gripper_rot_x, gripper_rot_y = _rot_axes(gripper_pose[:, 3:7])
-        new_inst_state[self.STATE_GRASPING_OBS] = {self.GRASPING_OBS.GOAL_POS          : goal_pose[:, :3].expand(self.num_envs,3),
+        new_inst_state[self.STATE_GRASPING_OBS] = {self.GRASPING_OBS.GOAL_POS          : self._grasping_episode_config.goal_object_pose[:, :3].expand(self.num_envs,3),
                                                    self.GRASPING_OBS.OBJECT_POS        : object_pose[:, :3].expand(self.num_envs,3),
                                                    self.GRASPING_OBS.OBJECT_ROT_X      : object_rot_x,
                                                    self.GRASPING_OBS.OBJECT_ROT_Y      : object_rot_y,
@@ -1735,6 +1751,14 @@ class GraspVecEnv(RobotVecEnv):
                                                  bell_width_a=0.6,
                                                  bell_width_b=0.1,
                                                  bell_b_weight=0.8)
+        object_pose_gate = self._grasping_conf.grasping_init_args.reward_object_pose_gate
+        if object_pose_gate == "hand":
+            reward_object_pose = reward_object_pose*(1-th.tanh(obj2hand_dist/self._grasping_conf.grasping_init_args.reward_object_pose_gate_distance))
+        elif object_pose_gate == "lift":
+            lift_gate = (state[self.STATE_OBJECT_LIFT][:,0,self.OBJECT_LIFT.LIFT,0]/self._grasping_conf.grasping_init_args.reward_object_lift_height).clamp(0.0, 1.0)
+            reward_object_pose = reward_object_pose*lift_gate
+        elif object_pose_gate is not None:
+            raise ValueError(f"Unknown reward_object_pose_gate '{object_pose_gate}', expected 'hand', 'lift' or None")
 
         # ---- Gripper closing ----
         # Rewards commanding the gripper shut, but only where that is useful: near the object
@@ -2023,7 +2047,10 @@ class GraspVecEnv(RobotVecEnv):
             # record_time("GraspVecEnv._set_current_ep_config: using provided goal pose")
         else:
             max_obj_z = self._thtens(self._grasping_conf.grasping_init_args.max_reach_height).expand(self.num_envs,1)
-            goal_obj_minmax_z = th.stack([min_obj_z.view(self.num_envs,1),
+            min_goal_z = min_obj_z
+            if self._grasping_conf.grasping_init_args.reward_object_pose_gate == "lift":
+                min_goal_z = min_goal_z + self._grasping_conf.grasping_init_args.reward_object_lift_height
+            goal_obj_minmax_z = th.stack([min_goal_z.view(self.num_envs,1),
                                         max_obj_z], dim=1).unsqueeze(2).view(self.num_envs,2,1)
             goal_obj_area_minmax_xyz = th.cat([self._grasping_conf.goal_obj_area_minmax_xy.expand(self.num_envs,2,2),
                                                 goal_obj_minmax_z], dim=2)
@@ -2031,7 +2058,10 @@ class GraspVecEnv(RobotVecEnv):
                                                             goal_obj_area_minmax_xyz[:,0],
                                                             goal_obj_area_minmax_xyz[:,1])
             goal_obj_quat = ros_rpy_to_quaternion_xyzw_th(self._thrand((self.num_envs,3))*math.pi*2)
-            sampled_goal_obj_pose_v_xyzxyzw = th.cat([sampled_goal_obj_pose_v_xyz, goal_obj_quat], dim=1).view((self.num_envs,7))
+            # Sampled in the world over goal_obj_area_minmax_xy, and expressed in the heading frame of the
+            # body's initial pose
+            sampled_goal_obj_pose_v_xyzxyzw = self._world_to_goal(th.cat([sampled_goal_obj_pose_v_xyz, goal_obj_quat], dim=1).view((self.num_envs,7)),
+                                                                  self._current_episode_config.vec_body_pose_xyzxyzw)
             # record_time("GraspVecEnv._set_current_ep_config: sampled goal pose")
         sampled_initial_object_position = unnormalize(self._thrand((self.num_envs,3))*2-1,
                                                       init_obj_area_minmax_xyz[:,0],
@@ -2052,6 +2082,8 @@ class GraspVecEnv(RobotVecEnv):
 
     def set_goals(self, goal_object_pose_vec_xyzxyzw : th.Tensor, reference_framce : Literal["absolute","relative"] = "absolute",
                   vec_mask : th.Tensor | None = None):
+        """Set the goal object poses, in the heading frame (see EpisodeGraspingConfiguration.goal_object_pose).
+        With reference_framce="relative" they are offsets from the current goals."""
         if vec_mask is None:
             vec_mask = self._all_vecs
         if reference_framce == "relative":
@@ -2077,6 +2109,27 @@ class GraspVecEnv(RobotVecEnv):
         else:
             surface_z = th.zeros_like(half_height)
         return object_pose_xyz_xyzw[:,2] - (surface_z + half_height)
+
+    def _heading_frame(self, body_pose_v7 : th.Tensor) -> tuple[th.Tensor, th.Tensor]:
+        """Position and orientation (xyzw) of the body's heading frame: at the body's horizontal position on
+        the z=0 plane, levelled with gravity and rotated only by the body's yaw."""
+        q = body_pose_v7[:, 3:7]
+        yaw = th.atan2(2*(q[:,3]*q[:,2] + q[:,0]*q[:,1]), 1 - 2*(q[:,1]**2 + q[:,2]**2))
+        position = th.cat([body_pose_v7[:, :2], th.zeros_like(body_pose_v7[:, 2:3])], dim=1)
+        return position, pure_yaw_quaternion_xyzw_th(yaw)
+
+    def _goal_to_world(self, goal_pose_v7 : th.Tensor, body_pose_v7 : th.Tensor) -> th.Tensor:
+        """World pose of a goal given in the heading frame of body_pose_v7."""
+        frame_pos, frame_quat = self._heading_frame(body_pose_v7)
+        return th.cat([frame_pos + th_quat_rotate(goal_pose_v7[:, :3], frame_quat),
+                       quat_mul_xyzw(frame_quat, goal_pose_v7[:, 3:7])], dim=1)
+
+    def _world_to_goal(self, pose_v7 : th.Tensor, body_pose_v7 : th.Tensor) -> th.Tensor:
+        """A world pose expressed in the heading frame of body_pose_v7, the inverse of _goal_to_world."""
+        frame_pos, frame_quat = self._heading_frame(body_pose_v7)
+        conj_frame_quat = th_quat_conj(frame_quat)
+        return th.cat([th_quat_rotate(pose_v7[:, :3] - frame_pos, conj_frame_quat),
+                       quat_mul_xyzw(conj_frame_quat, pose_v7[:, 3:7])], dim=1)
 
     def _object_scales_xyz(self) -> th.Tensor:
         """Per-env x, y, z factors the target object is scaled by in this episode, shape (envs, 3)."""
@@ -2116,8 +2169,10 @@ class GraspVecEnv(RobotVecEnv):
 
     def _set_goal_cube_marker_pose(self, vec_mask : th.Tensor):
         if isinstance(self._adapter, BaseVecSimulationAdapter) and self._grasping_conf.show_goal_marker:
+            body_pose = self._adapter.getLinksState(self._main_body_mon_link_ids, use_com_pose=False)[:,0,:7]
+            goal_pose = self._goal_to_world(self._grasping_episode_config.goal_object_pose, body_pose)
             self._adapter.setLinksStateDirect(  link_names=[self._goal_cube_marker_link],
-                                                link_states_pose_vel=th.cat([self._grasping_episode_config.goal_object_pose,
+                                                link_states_pose_vel=th.cat([goal_pose,
                                                                              self._thzeros((self.num_envs,6,))], dim = 1).unsqueeze(1),
                                                 vec_mask=vec_mask)
 

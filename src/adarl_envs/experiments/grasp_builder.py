@@ -308,6 +308,8 @@ def runner_builder(seed,
                                                 reward_manipulator_ground_contact_weight = env_builder_args.pop("reward_manipulator_ground_contact_weight", 0.0),
                                                 reward_object_lift_weight = env_builder_args.pop("reward_object_lift_weight", 0.0),
                                                 reward_object_lift_height = env_builder_args.pop("reward_object_lift_height", 0.02),
+                                                reward_object_pose_gate = env_builder_args.pop("reward_object_pose_gate", "hand"),
+                                                reward_object_pose_gate_distance = env_builder_args.pop("reward_object_pose_gate_distance", 0.05),
                                                 camera_hide_robot = env_builder_args.pop("camera_hide_robot", False),
                                                 obs_camera_model = env_builder_args.pop("obs_camera_model", None),
                                                 obs_camera_crop = env_builder_args.pop("obs_camera_crop", None),
@@ -838,9 +840,8 @@ def get_kyon_args(robot_options : dict = {}):
                                 "fixed_base_x" : -0.2,
                                 "fixed_base_y" : 0.0,
                                 "fixed_base_z" : 0.45,
-                                "dagana_type" : gripper_type,
                                 "dagana_model" : "boxy",
-                                "parallel_dagana" : "false"
+                                "parallel_dagana" : bool_to_xacro[parallel_gripper]
                                 # "visual_mesh_subfolder":""
                                 },
             "xacro_extra_pkg_paths" : descriptions,

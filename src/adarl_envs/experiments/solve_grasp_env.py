@@ -21,7 +21,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
     algo = args["algorithm"]                                
     if algo == "sac" or algo == "ppo":
-        train_envs = 4096
+        train_envs = 2048
     elif algo == "asac":
         train_envs = 2048
     elif algo == "sac_128env":
@@ -72,6 +72,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_joint_position_limit_weight" :  0.0,
         "reward_joint_position_weight" :        4.0,
         "reward_object_pose_weight" :           2.0,
+        "reward_object_pose_gate" :             "lift", # the object pose only counts with the object lifted ("hand": in the gripper)
+        "reward_object_pose_gate_distance" :    0.05, # scale of the "hand" gate
         "reward_gripper_pose_weight" :          1.0,
         "reward_gripper_close_weight" :         0.5, # close the gripper near the object
         "reward_gripper_grasp_weight" :         0.0, # close the gripper *on* the object (contact-gated)
@@ -334,7 +336,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                             # #  eval_conf_video_jump_feasible
                         ]
     if algo.lower() in ["sac", "sac_128env"]:
-        buffer_eps = args["buffer_eps"] if args["buffer_eps"] is not None else 10
+        buffer_eps = args["buffer_eps"] if args["buffer_eps"] is not None else 8
         buffer_size = train_envs*buffer_eps*max_steps_per_episode
         sac_train(  seed,
                     folderName,

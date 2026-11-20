@@ -148,7 +148,8 @@ def runner_builder(seed,
                                                              # xbot2_mujoco's --pose-link), relative to the main body.
                                                              simpleposes_url = env_builder_args.get("simpleposes_url"),
                                                              simpleposes_link_names = env_builder_args.get("simpleposes_link_names"),
-                                                             max_pose_age_sec = env_builder_args.get("simpleposes_max_pose_age_sec", 0.25)),
+                                                             max_pose_age_sec = env_builder_args.get("simpleposes_max_pose_age_sec", 0.25),
+                                                             max_state_age_sec = env_builder_args.get("xbotzmq_max_state_age_sec", 0.25)),
                                     vec_size = 1,
                                     th_device = th_device)
     elif mode == "mujoco":
@@ -718,10 +719,13 @@ def get_kyon_args(robot_options : dict = {}):
     spawn_zed_cameras = robot_options.get("spawn_zed_cameras", False)
     # "revolute": the dagana's claw swings about the clamp joint, which is in radians.
     # "parallel": the claw slides towards the fixed jaw, the clamp joint is the gap between the jaws in meters.
+    # "parallelogram": both fingers ride on parallelogram linkages, the clamp joint is the cranks' angle in
+    # radians and every other gripper joint mimics it (needs a simulator that honours URDF mimic joints).
     gripper_type = robot_options.get("gripper_type", "revolute")
-    if gripper_type not in ("revolute", "parallel"):
-        raise ValueError(f"Unknown gripper_type '{gripper_type}', expected 'revolute' or 'parallel'")
+    if gripper_type not in ("revolute", "parallel", "parallelogram"):
+        raise ValueError(f"Unknown gripper_type '{gripper_type}', expected 'revolute', 'parallel' or 'parallelogram'")
     parallel_gripper = gripper_type == "parallel"
+    parallelogram_gripper = gripper_type == "parallelogram"
     # 500 is what the policies are trained with, but through xbot's explicit impedance loop it makes
     # the held arm chatter: xbot runs want something like the controlled arm's 20.
     spawn_legs = spawn_legs or ctrl_legs
@@ -757,7 +761,7 @@ def get_kyon_args(robot_options : dict = {}):
     homingp = left_arm_homing if ctrl_arm == "left" else right_arm_homing  # shoulder_yaw, shoulder_pitch, elbow_pitch, wrist_pitch, wrist_yaw
     homingp_other_arm = right_arm_homing if ctrl_arm == "left" else left_arm_homing  # shoulder_yaw, shoulder_pitch, elbow_pitch, wrist_pitch, wrist_yaw
     homing = {(rname, j): v for j, v in zip(ctrl_arm_joints, homingp)}
-    homing[(rname, ctrl_gripper_joint)] = 0.06 if parallel_gripper else 0.3  # gripper open
+    homing[(rname, ctrl_gripper_joint)] = {"revolute" : 0.3, "parallel" : 0.06, "parallelogram" : 0.49}[gripper_type]  # gripper open
     homing.update({(rname, j): v for j, v in zip(held_arm_joints, homingp_other_arm)})
     homing[(rname, held_gripper_joint)] = 0.01 if parallel_gripper else 0.1
     # The prismatic clamp of the parallel gripper needs its own gains and dof properties, in N/m,
@@ -840,8 +844,9 @@ def get_kyon_args(robot_options : dict = {}):
                                 "fixed_base_x" : -0.2,
                                 "fixed_base_y" : 0.0,
                                 "fixed_base_z" : 0.45,
-                                "dagana_model" : "boxy",
-                                "parallel_dagana" : bool_to_xacro[parallel_gripper]
+                                "dagana_model" : robot_options.get("dagana_model", "boxy"),
+                                "parallel_dagana" : bool_to_xacro[parallel_gripper],
+                                "parallelogram_dagana" : bool_to_xacro[parallelogram_gripper]
                                 # "visual_mesh_subfolder":""
                                 },
             "xacro_extra_pkg_paths" : descriptions,
@@ -884,8 +889,10 @@ def get_kyon_args(robot_options : dict = {}):
             # The env adds the feet and the object, the knees touch the ground when the robot kneels or falls
             "enable_link_collisions" : ([((rname, f"knee_{i}"), [("ground","ground_link")]) for i in range(1,5)]
                                         if spawn_legs else [ ]),
-            "manipulator_links" : [(rname, f"dagana_{ctrl_arm_id}_base"), (rname, f"dagana_{ctrl_arm_id}_claw")],
-            "gripper_links" : [(rname, f"dagana_{ctrl_arm_id}_base"), (rname, f"dagana_{ctrl_arm_id}_claw")],
+            "manipulator_links" : [(rname, f"dagana_{ctrl_arm_id}_{link}")
+                                   for link in (("base", "jaw", "claw") if parallelogram_gripper else ("base", "claw"))],
+            "gripper_links" : [(rname, f"dagana_{ctrl_arm_id}_{link}")
+                               for link in (("jaw", "claw") if parallelogram_gripper else ("base", "claw"))],
             # The clamp joint is agent-controlled, so the gripper-closing rewards can act on it.
             # Homing is open, and the joint closes towards its lower limit.
             "gripper_joints" : [(rname, ctrl_gripper_joint)],
@@ -897,10 +904,14 @@ def get_kyon_args(robot_options : dict = {}):
                                      if parallel_gripper else 20.0),
             "mjx_opt_preset" : "faster",
             **dof_overrides,
-            # Two points on the face of each jaw, 0.03m and 0.09m from where the jaw starts: the gripper
-            # targets the object anywhere on the segment between them, see gripper_link_transforms.
-            "gripper_link_transforms" : [[(0.0,   -0.0145,  0.111,     0.0, 0.0, 0.0, 1.0), (0.0,   -0.0145,  0.171,     0.0, 0.0, 0.0, 1.0)],
-                                         [(-0.067, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0), (-0.127, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0)]],
+            # Two points on the face of each jaw, 0.03m and 0.09m from where the jaw starts (0.02m and 0.07m
+            # from where the parallelogram's 0.08m fingers start): the gripper targets the object anywhere on
+            # the segment between them, see gripper_link_transforms.
+            "gripper_link_transforms" : ([[(0.0,    0.005,   0.026,     0.0, 0.0, 0.0, 1.0), (0.0,    0.005,   0.076,     0.0, 0.0, 0.0, 1.0)],
+                                          [(0.0,   -0.005,   0.026,     0.0, 0.0, 0.0, 1.0), (0.0,   -0.005,   0.076,     0.0, 0.0, 0.0, 1.0)]]
+                                         if parallelogram_gripper else
+                                         [[(0.0,   -0.0145,  0.111,     0.0, 0.0, 0.0, 1.0), (0.0,   -0.0145,  0.171,     0.0, 0.0, 0.0, 1.0)],
+                                          [(-0.067, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0), (-0.127, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0)]]),
             "held_joints_damping" :   {"default": 50.0,
                                        **({(rname, held_gripper_joint): parallel_gripper_damping} if parallel_gripper else {})},
             "held_joints_stiffness" : {"default": 500.0,

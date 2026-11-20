@@ -68,7 +68,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_joint_power_weight" :           0.0,
         "reward_joint_actacc_weight" :          0.0,
         "reward_joint_actdiff_weight" :         0.1,
-        "reward_joint_torque_weight" :          0.0, #0.001, 
+        "reward_joint_torque_weight" :          0.001, 
         "reward_joint_position_limit_weight" :  0.0,
         "reward_joint_position_weight" :        4.0,
         "reward_object_pose_weight" :           2.0,

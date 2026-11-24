@@ -13,4 +13,4 @@ exec ros2 launch $script_dir/all_kyon_ros2_mjcf.launch.xml \
  mjcf_cmd:="$python -m adarl.adapters.mjcf_export $script_dir/kyon_grasp_scene.yaml" \
  world:=$script_dir/world_flat_ground.xml \
  arms:=true camera_front_down:=true \
- 
+ "$@"

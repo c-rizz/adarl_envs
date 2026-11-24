@@ -249,6 +249,7 @@ class LocomotionVecEnv(RobotVecEnv):
     @dataclass
     class SubRewards:
         contacts : th.Tensor
+        failure : th.Tensor
         feet_air_time : th.Tensor
         feet_ground_time : th.Tensor
         feet_on_ground : th.Tensor
@@ -467,6 +468,7 @@ class LocomotionVecEnv(RobotVecEnv):
             joint_actacc =          self._thtens([float("-inf"), 0            ]),
             joint_actdiff =         self._thtens([float("-inf"), 0            ]),
             contacts =              self._thtens([float("-inf"), float("+inf")]),
+            failure =               self._thtens([-1,            0            ]),
             feet_air_time =         self._thtens([float("-inf"), float("+inf")]),
             feet_ground_time =      self._thtens([float("-inf"), float("+inf")]),
             feet_on_ground =        self._thtens([float("-inf"), float("+inf")]),
@@ -1606,8 +1608,15 @@ class LocomotionVecEnv(RobotVecEnv):
         if self._configuration.init_args.fail_on_safety:
             failed = th.logical_or(failed, safety_triggered)
 
+        # ---------------- FAILURE REWARD ----------------
+        # A cost paid once, on the step that ends the episode by termination (crash, body under the ground,
+        # tilt past terminal_gravity_angle): falling loses the rest of the episode, unlike reaching the time
+        # limit, which is a truncation and costs nothing.
+        reward_failure = -self.are_states_terminal(state).to(current_state_locom_vec.dtype).view((self.num_envs,))
+
         raw_rewards = LocomotionVecEnv.SubRewards(
             contacts = reward_contacts,
+            failure = reward_failure,
             feet_air_time = reward_feet_air_time,
             feet_ground_time = reward_feet_ground_time,
             feet_on_ground = reward_feet_on_ground,

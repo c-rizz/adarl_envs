@@ -148,6 +148,9 @@ def grasp_builder_and_args(args : dict[str,Any]):
     # rate, and the time the frame stack spans.
     step_length_sec = 40/1024  # use multiples of 1/1024 to keep it representable in binary (so we can step precisely)
     max_steps_per_episode = 150 #int(ep_duration_sec/step_length_sec)
+    # Must be the gripper the policy was trained with (solve_grasp_env.py); on xbot, the one the simulator or
+    # the robot has (launch_kyon_grasp_mujoco.sh)
+    kyon_gripper_type = "parallel" # "revolute"/"parallel", see gripper_type in get_kyon_args
     mode = args["mode"].lower()
     realworld = mode == "xbot-zmq"
 
@@ -296,7 +299,9 @@ def grasp_builder_and_args(args : dict[str,Any]):
             "ctrl_legs" : True,
             # The observation camera attaches to the front-down ZED's left imager frame, which only
             # exists when the head cameras are part of the model.
-            "spawn_zed_cameras" : True
+            "spawn_zed_cameras" : True,
+            "gripper_type" : kyon_gripper_type,
+            "dagana_teeth" : False
         },
         "mjx_warp_nccdmax" : 20,
         "mjx_warp_disabled_overflow_warnings" : 1 << 9 | 1 << 10, # solver and linesearch iterations, printed at every step on the pyramids
@@ -305,7 +310,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "safety_cooldown_halflife_sec" : 1.0,
         "gripper_close_distance" : 0.05,
         "use_depth_cam" : True,
-        "use_gray_cam" : True,
+        "use_gray_cam" : not args["no_gray_cam"],
         "obs_camera_crop" : 1.0,
         "camera_hide_robot" : False,
         # The real camera produces the stereo artifacts itself: only the simulation adds them.
@@ -714,6 +719,7 @@ if __name__ == "__main__":
     ap.add_argument("--ignore-camera-fov-mismatch", default=False, action='store_true', help="If in xbot-zmq mode, only warn when the camera's field of view differs from the simulated one")
     ap.add_argument("--gamepad-addr", default="tcp://localhost:5666", type=str, help="joyzmq gamepad publisher address to connect to for interactive goal control")
     ap.add_argument("--no-obs-cam", default=False, action='store_true', help="Do not use observation camera")
+    ap.add_argument("--no-gray-cam", default=False, action='store_true', help="Observe only the depth image, without the grayscale one, as a policy trained with use_gray_cam=False")
 
     ap.set_defaults(feature=True)
     args = vars(ap.parse_args())

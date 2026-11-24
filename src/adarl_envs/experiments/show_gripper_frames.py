@@ -17,6 +17,7 @@ Usage:
     python3 show_gripper_frames.py --dagana-model boxy_slim  # kyon's gripper geometry ('default'/'boxy'/'boxy_slim')
     python3 show_gripper_frames.py --collision               # start showing the collision geometry instead of the visual one
     python3 show_gripper_frames.py --highres-meshes          # kyon's full resolution meshes instead of the low resolution ones
+    python3 show_gripper_frames.py --simplified-collision    # kyon's simplified collision meshes
 Ctrl-C quits.
 """
 from __future__ import annotations
@@ -310,8 +311,12 @@ if __name__ == "__main__":
     ap.add_argument("--gripper-type", default="revolute", type=str, help="gripper_type robot option ('revolute'/'parallel'/'parallelogram')")
     ap.add_argument("--dagana-model", default=None, type=str,
                     help="dagana_model robot option for kyon ('default'/'boxy'/'boxy_slim'), the env's default if not given")
+    ap.add_argument("--no-teeth", default=False, action="store_true",
+                    help="dagana_teeth robot option for kyon: remove the cylinders across the tips of the boxy/boxy_slim revolute jaws")
     ap.add_argument("--highres-meshes", default=False, action="store_true",
                     help="Use kyon's full resolution meshes instead of the low resolution ones (sets its visual_mesh_subfolder xacro arg to '')")
+    ap.add_argument("--simplified-collision", default=False, action="store_true",
+                    help="Use kyon's simplified collision meshes (sets its collision_mesh_subfolder xacro arg to 'collision_simplified')")
     ap.add_argument("--collision", default=False, action="store_true", help="Start showing the collision geometry instead of the visual one")
     ap.add_argument("--port", default=8080, type=int, help="Port of the viser server")
     ap.add_argument("--no-browser", default=False, action="store_true", help="Do not open the browser tab, only print its address")
@@ -319,6 +324,13 @@ if __name__ == "__main__":
     robot_options = {"gripper_type" : args["gripper_type"]}
     if args["dagana_model"] is not None:
         robot_options["dagana_model"] = args["dagana_model"]
+    if args["no_teeth"]:
+        robot_options["dagana_teeth"] = False
+    model_kwargs_overrides = {}
+    if args["highres_meshes"]:
+        model_kwargs_overrides["visual_mesh_subfolder"] = ""
+    if args["simplified_collision"]:
+        model_kwargs_overrides["collision_mesh_subfolder"] = "collision_simplified"
     show_gripper_frames(robot=args["robot"], robot_options=robot_options, show_collision=args["collision"],
                         open_browser=not args["no_browser"], port=args["port"],
-                        model_kwargs_overrides={"visual_mesh_subfolder" : ""} if args["highres_meshes"] else {})
+                        model_kwargs_overrides=model_kwargs_overrides)

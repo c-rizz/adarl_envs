@@ -649,15 +649,18 @@ robot_args_registry["quad"] = get_quad_args
 
 def kyon_revolute_dof_overrides(rname : str = "kyon") -> dict[str, dict]:
     """Per-joint armature/damping/frictionloss for the kyon joints, as in the joint classes of
-    iit-kyon-ros-pkg/kyon_mujoco/mjcf/kyon_options.xml.xacro. The joints that are not in there
-    (e.g. the ankle pitch of the flat feet) get the None-key defaults."""
+    iit-kyon-ros-pkg/kyon_mujoco/mjcf/kyon_options.xml.xacro (the arm ones are the motor_* classes,
+    from the Isaac motor configuration). The joints that are not in there (e.g. the ankle pitch of
+    the flat feet) get the None-key defaults."""
     # class: (armature, damping, frictionloss), joints
     classes = {
-        "kyon_arm":    ((0.4,  3.0,  5.0),  [f"{jn}{i}" for jn in ["shoulder_yaw_", "shoulder_pitch_", "elbow_pitch_", "wrist_pitch_", "wrist_yaw_"] for i in (1,2)]),
-        "kyon_leg":    ((0.25, 1.8,  5.0),  [f"{jn}{i}" for jn in ["hip_roll_", "hip_pitch_", "knee_pitch_"] for i in range(1,5)]),
-        "kyon_ankle":  ((0.4,  3.0,  5.0),  [f"ankle_yaw_{i}" for i in range(1,5)]),
-        "kyon_wheel":  ((0.1,  0.01, 0.01), [f"wheel_joint_{i}" for i in range(1,5)]),
-        "kyon_dagana": ((0.4,  3.0,  5.0),  [f"dagana_{i}_clamp_joint" for i in (1,2)]),
+        "motor_b":      ((0.472, 5.1,  2.75), [f"shoulder_pitch_{i}" for i in (1,2)]),
+        "motor_c":      ((0.382, 6.75, 3.2),  [f"{jn}{i}" for jn in ["shoulder_yaw_", "elbow_pitch_"] for i in (1,2)]),
+        "motor_d":      ((0.078, 0.7,  1.0),  [f"{jn}{i}" for jn in ["wrist_pitch_", "wrist_yaw_"] for i in (1,2)]),
+        "motor_dagana": ((0.078, 0.7,  1.0),  [f"dagana_{i}_clamp_joint" for i in (1,2)]),
+        "kyon_leg":     ((0.25,  1.8,  5.0),  [f"{jn}{i}" for jn in ["hip_roll_", "hip_pitch_", "knee_pitch_"] for i in range(1,5)]),
+        "kyon_ankle":   ((0.4,   3.0,  5.0),  [f"ankle_yaw_{i}" for i in range(1,5)]),
+        "kyon_wheel":   ((0.1,   0.01, 0.01), [f"wheel_joint_{i}" for i in range(1,5)]),
     }
     default = (0.234, 1.7, 4.68)
     overrides = {"revolute_dof_armature_override" : {None: default[0]},

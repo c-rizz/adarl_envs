@@ -130,7 +130,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "randomized_reference_filter_distribution" : ("uniform", (20.0, 50.0)),
         "record_video" : True,
         "reward_contacts_weight" :                  eps,
-        "reward_failure_weight" :                   eps,
+        "reward_failure_weight" :                   30.0, # paid once at termination: about what staying alive would have cost in penalties
         "reward_feet_air_time_weight" :             10.0,
         "reward_feet_ground_time_weight" :          eps,
         "reward_feet_on_ground_weight" :            0.5,

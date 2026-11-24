@@ -307,6 +307,9 @@ def runner_builder(seed,
                                                 reward_joint_stand_velocity_weight = env_builder_args.pop("reward_joint_stand_velocity_weight", 0.0),
                                                 reward_gripper_grasp_weight = env_builder_args.pop("reward_gripper_grasp_weight", 0.0),
                                                 reward_manipulator_ground_contact_weight = env_builder_args.pop("reward_manipulator_ground_contact_weight", 0.0),
+                                                reward_feet_ground_contact_weight = env_builder_args.pop("reward_feet_ground_contact_weight", 0.0),
+                                                knee_contact_links = env_builder_args.pop("knee_contact_links", []),
+                                                reward_knee_ground_contact_weight = env_builder_args.pop("reward_knee_ground_contact_weight", 0.0),
                                                 reward_object_lift_weight = env_builder_args.pop("reward_object_lift_weight", 0.0),
                                                 reward_object_lift_height = env_builder_args.pop("reward_object_lift_height", 0.02),
                                                 reward_object_pose_gate = env_builder_args.pop("reward_object_pose_gate", "hand"),
@@ -326,6 +329,7 @@ def runner_builder(seed,
                                                 randomized_object_mass_ratios = env_builder_args.pop("randomized_object_mass_ratios", None),
                                                 randomized_object_scale_ratios = env_builder_args.pop("randomized_object_scale_ratios", None),
                                                 randomized_object_scale_uniform = env_builder_args.pop("randomized_object_scale_uniform", True),
+                                                randomized_object_face = env_builder_args.pop("randomized_object_face", False),
                                                 blind_episodes_ratio = env_builder_args.pop("blind_episodes_ratio", 0.0),
                                                 randomized_ground_tint = env_builder_args.pop("randomized_ground_tint", None),
                                                 randomized_object_color = env_builder_args.pop("randomized_object_color", None),
@@ -770,10 +774,11 @@ def get_kyon_args(robot_options : dict = {}):
     parallel_gripper_damping = 2000.0
     dof_overrides = kyon_revolute_dof_overrides(rname)
     if parallel_gripper:
+        jaw_radius = 0.1
         for jn in gripper_joints:
-            dof_overrides["revolute_dof_armature_override"][(rname, jn)] = 40.0
-            dof_overrides["revolute_dof_damping_override"][(rname, jn)] = 300.0
-            dof_overrides["revolute_dof_frictionloss_override"][(rname, jn)] = 50.0
+            dof_overrides["revolute_dof_armature_override"][(rname, jn)] /= jaw_radius**2
+            dof_overrides["revolute_dof_damping_override"][(rname, jn)] /= jaw_radius**2
+            dof_overrides["revolute_dof_frictionloss_override"][(rname, jn)] /= jaw_radius
     homing_ref = homing.copy()
     if spawn_legs:
         hip_pitch = -0.8727 # = -50/180*3.14159
@@ -810,8 +815,12 @@ def get_kyon_args(robot_options : dict = {}):
         homing.update(legs_homing)
         homing_ref.update(legs_homing_ref)
 
-    j_pos_range_arms = 0.8  # fraction of each joint's range usable around the homing reference
+    default_j_pos_range_arms = 0.8  # fraction of each joint's range usable around the homing reference
     j_pos_range_legs = 0.3  # fraction of each joint's range usable around the homing reference
+    def j_pos_range_arms(jn):
+        return {"shoulder_yaw_1" : 0.7,
+                "shoulder_yaw_2" : 0.7,
+                }.get(jn, default_j_pos_range_arms)
 
     feet_links  = [ ('kyon', 'contact_1'),
                     ('kyon', 'contact_2'),
@@ -846,7 +855,9 @@ def get_kyon_args(robot_options : dict = {}):
                                 "fixed_base_z" : 0.45,
                                 "dagana_model" : robot_options.get("dagana_model", "boxy"),
                                 "parallel_dagana" : bool_to_xacro[parallel_gripper],
-                                "parallelogram_dagana" : bool_to_xacro[parallelogram_gripper]
+                                "parallelogram_dagana" : bool_to_xacro[parallelogram_gripper],
+                                # the cylinders across the tips of the boxy/boxy_slim revolute jaws
+                                "dagana_teeth" : bool_to_xacro[robot_options.get("dagana_teeth", True)]
                                 # "visual_mesh_subfolder":""
                                 },
             "xacro_extra_pkg_paths" : descriptions,
@@ -880,8 +891,8 @@ def get_kyon_args(robot_options : dict = {}):
                                                      [ 0.9, 0.9, 0.9]] for k in homing.keys()},
             "control_limits_center" : homing_ref,
             "control_limits_ratios_minmax_pve" : {(rname,k): th.as_tensor(
-                                                    [[ j_pos_range_arms, 0.9, 0.9],
-                                                     [ j_pos_range_arms, 0.9, 0.9]]) for k in arm_joints + gripper_joints}
+                                                    [[ j_pos_range_arms(k), 0.9, 0.9],
+                                                     [ j_pos_range_arms(k), 0.9, 0.9]]) for k in arm_joints + gripper_joints}
                                                  | {(rname,k): th.as_tensor(
                                                     [[ j_pos_range_legs, 0.9, 0.9],
                                                      [ j_pos_range_legs, 0.9, 0.9]]) for k in leg_joints},
@@ -889,6 +900,7 @@ def get_kyon_args(robot_options : dict = {}):
             # The env adds the feet and the object, the knees touch the ground when the robot kneels or falls
             "enable_link_collisions" : ([((rname, f"knee_{i}"), [("ground","ground_link")]) for i in range(1,5)]
                                         if spawn_legs else [ ]),
+            "knee_contact_links" : [(rname, f"knee_{i}") for i in range(1,5)] if spawn_legs else [],
             "manipulator_links" : [(rname, f"dagana_{ctrl_arm_id}_{link}")
                                    for link in (("base", "jaw", "claw") if parallelogram_gripper else ("base", "claw"))],
             "gripper_links" : [(rname, f"dagana_{ctrl_arm_id}_{link}")

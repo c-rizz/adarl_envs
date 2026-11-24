@@ -232,6 +232,23 @@ class TestFeetClearance:
         assert self._clearance(loco, 0.0, moving=False) == 0.0
 
 
+class TestFailure:
+    """Costs the step that ends the episode by termination, and nothing else."""
+
+    def _failure(self, loco, gravity_z : float) -> float:
+        env = loco.env
+        state = _stance_state(loco, moving=True)
+        state[env.STATE_EXTRINSIC][:, 0, field_index(env, env.STATE_EXTRINSIC, env.EXTRINSIC_FIELDS.BODY_REL_GRAVITY_Z), 0] = gravity_z
+        return sub_rewards(env, state)["failure"]
+
+    def test_zero_while_upright(self, loco):
+        assert self._failure(loco, -1.0) == 0.0
+
+    def test_negative_when_tilted_past_the_terminal_angle(self, loco):
+        assert loco.env.are_states_terminal(loco.fresh_state()).sum() == 0
+        assert self._failure(loco, 0.0) < 0.0
+
+
 class TestSafetyTriggered:
     """Penalizes the decaying safety states, averaged over the posref and the limits safety."""
 

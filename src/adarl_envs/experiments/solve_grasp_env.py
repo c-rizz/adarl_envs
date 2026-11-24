@@ -16,8 +16,9 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     debug_level = 1
     mode = args["mode"].lower()
     kyon_gripper_type = "revolute" # "revolute"/"parallel", see gripper_type in get_kyon_args
+    dagana_teeth = True # the cylinders across the jaw tips, which only the revolute gripper has
     step_length_sec = 40/1024  # use multiples of 1/1024 to keep it representable in binary (so we can step precisely)
-    max_steps_per_episode=150 #int(ep_duration_sec/step_length_sec)
+    max_steps_per_episode=200 #int(ep_duration_sec/step_length_sec)
 
     algo = args["algorithm"]                                
     if algo == "sac" or algo == "ppo":
@@ -44,7 +45,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
     obs_cam = not args["no_obs_cam"]
     use_depth_cam = True
-    use_gray_cam = True
+    use_gray_cam = False
     # Grayscale is used anyway when depth is off (mirrors GraspVecEnv._camera_modalities). Each
     # enabled modality is a separate image observation, so the actor filter must list them all or
     # the latent extractor never sees them.
@@ -78,6 +79,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_gripper_close_weight" :         0.5, # close the gripper near the object
         "reward_gripper_grasp_weight" :         0.0, # close the gripper *on* the object (contact-gated)
         "reward_manipulator_ground_contact_weight" : 1.0, # penalty while a manipulator link touches the ground
+        "reward_feet_ground_contact_weight" :   1.0, # the fraction of the feet touching the ground
+        "reward_knee_ground_contact_weight" :   1.0, # penalty while a knee touches the ground
         "reward_object_lift_weight" :           0.25, # the object's center raised from rest, maxed at reward_object_lift_height
         "reward_object_lift_height" :           0.02,
         "reward_joint_stand_position_weight" :  1.0, # only in the blind episodes
@@ -153,6 +156,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "randomized_mass_ratios" : ("normal", (1.0, 0.1*r)),
         "randomized_object_mass_ratios" : ("uniform", [0.5*r,2.0*r]), # the cube is 0.1 kg nominal
         "randomized_object_scale_ratios" : ("uniform", [0.75*r,1.75*r]), # the cube is 4 cm nominal: 3 to 7 cm
+        "randomized_object_face" : True, # a random face down, so that the observed object frame covers all its orientations
         "blind_episodes_ratio" : 0.05, #0.01*r if obs_cam else 0.0,
         "randomized_ground_tint" : ("uniform", [0.4*v,1.4*v]),
         "randomized_object_color" : ("uniform", [0.2*v,1.0*v]),
@@ -194,8 +198,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
             geom : {"condim" : 4, "friction" : np.array([1.0, 0.03, 0.0001])} # sliding, torsional, rolling
             for geom in ["cube#collision"]
                         + ([f"kyon#dagana_1_{part}_collision" for part in ("base_jaw", "claw_jaw")
-                                                                             # only the revolute gripper has the tip cylinders
-                                                                             + (("base_tip", "claw_tip") if kyon_gripper_type == "revolute" else ())]
+                                                                             + (("base_tip", "claw_tip") if dagana_teeth and kyon_gripper_type == "revolute" else ())]
                            if args["robot"]=="kyon" else [])
         },
         "mjx_opt_preset" : "mujoco_default",
@@ -214,7 +217,9 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
             # The observation camera attaches to the front-down ZED's left imager frame, which only
             # exists when the head cameras are part of the model.
             "spawn_zed_cameras" : True,
-            "gripper_type" : kyon_gripper_type
+            "gripper_type" : kyon_gripper_type,
+            "dagana_model" : "boxy_slim",
+            "dagana_teeth" : dagana_teeth
         },
         "mjx_warp_nccdmax" : 20,
         "observe_camera" : obs_cam,

@@ -18,7 +18,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     if algo == "ppo":
         train_envs = 8192
     elif algo == "sac":
-        train_envs = 2048
+        train_envs = 1024
     elif algo == "sac_small" or algo == "ppo_small":
         train_envs = 8
     else:
@@ -31,7 +31,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
     position_delta = args["position_delta"]
 
-    world = "pyramids"
+    world = "flat_ground"
     # Standing upright on the rear legs the pelvis is much higher off the ground, and the robot tips
     # over much more easily than the quadruped
     is_humanoid = args["robot"].lower() == "kyon_humanoid"
@@ -132,14 +132,14 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "randomized_reference_filter_distribution" : ("uniform", (20.0, 50.0)),
         "record_video" : True,
         "reward_contacts_weight" :                  eps,
-        "reward_failure_weight" :                   eps,
+        "reward_failure_weight" :                   30.0, # paid once at termination: about what staying alive would have cost in penalties
         "reward_feet_air_time_weight" :             10.0,
         "reward_feet_ground_time_weight" :          eps,
         "reward_feet_on_ground_weight" :            0.5,
         "reward_feet_step_height_weight" :          0.5,
         "reward_heading_velocity_weight" :          eps,
         "reward_heading_weight" :                   eps,
-        "reward_health_weight" :                    1.0,
+        "reward_health_weight" :                    0.3,
         "reward_height_position_weight" :           0.5,
         "reward_height_velocity_weight" :           0.1,
         "reward_joint_acc_on_vel_weight" :          eps,
@@ -387,7 +387,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                     # The heightmap adds 150 floats to each observation
                                                     buffer_size=(3*1024)*1_000 if args["heightmap"] else (5*1024)*1_000, # 10_240_000 Should fit in 16Gb of VRAM
                                                     total_steps=2_000_000_000,
-                                                    train_freq_vstep=5,
+                                                    train_freq_vstep=2,
                                                     grad_steps=10,
                                                     learning_starts=max_steps_per_episode*max(train_envs*1, 100),
                                                     parallel_envs=train_envs,

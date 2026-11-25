@@ -368,6 +368,8 @@ def runner_builder(seed,
                                                 manipulator_tip_links=env_builder_args.pop("gripper_links"),
                                                 observe_camera=env_builder_args.pop("observe_camera"),
                                                 observe_object_pose=env_builder_args.pop("observe_object_pose"),
+                                                observe_object_position=env_builder_args.pop("observe_object_position", False),
+                                                noise_object_pos_ep_mustd_step_std=tuple(env_builder_args.pop("noise_object_pos_ep_mustd_step_std", (0.0, 0.0, 0.0))),
                                                 observe_initial_object_pose=env_builder_args.pop("observe_initial_object_pose"),
                                                 allow_object_pose_placeholder=env_builder_args.pop("allow_object_pose_placeholder", False),
                                                 object_pose_from_adapter=env_builder_args.pop("object_pose_from_adapter", True),
@@ -768,10 +770,15 @@ def get_kyon_args(robot_options : dict = {}):
     homing[(rname, ctrl_gripper_joint)] = {"revolute" : 0.3, "parallel" : 0.06, "parallelogram" : 0.49}[gripper_type]  # gripper open
     homing.update({(rname, j): v for j, v in zip(held_arm_joints, homingp_other_arm)})
     homing[(rname, held_gripper_joint)] = 0.01 if parallel_gripper else 0.1
+    # The revolute clamp's impedance damping, in Nms/rad. Its torque is computed explicitly at each sim step, which is
+    # stable while damping*sim_dt/inertia < 2: with the clamp's inertia (the motor's armature 0.00353 plus the claw's
+    # 0.0012 kg*m^2) that is below ~9.6 at 1/1024s. 3 is about critical damping with stiffness 500.
+    revolute_gripper_damping = 3.0
     # The prismatic clamp of the parallel gripper needs its own gains and dof properties, in N/m,
     # Ns/m, kg and N. They are the revolute clamp's ones as seen 0.1m from its axis, at mid jaw.
     parallel_gripper_stiffness = 50000.0
-    parallel_gripper_damping = 2000.0
+    parallel_gripper_damping = revolute_gripper_damping/0.1**2
+    gripper_damping = parallel_gripper_damping if parallel_gripper else revolute_gripper_damping
     dof_overrides = kyon_revolute_dof_overrides(rname)
     if parallel_gripper:
         jaw_radius = 0.1
@@ -873,7 +880,17 @@ def get_kyon_args(robot_options : dict = {}):
             "robot_root_link" : "pelvis",
             "homing_body_pose_xyz_xyzw" : (-0.20, 0., 0.45, 0., 0.02, 0., 1.),
             "default_max_joint_impedance_ctrl_torque" : 150.0,
-            "max_joint_impedance_ctrl_torques" : {},
+            # The arms' motors efforts, as in kyon_urdf's limits.urdf.xacro (motorB/C/D_effort), and the revolute
+            # dagana's (motor_dagana_effort, estimated from its motor's datasheet). The legs keep the default.
+            "max_joint_impedance_ctrl_torques" : {(rname, f"{jn}{i}") : eff
+                                                  for jn, eff in [("shoulder_yaw_",   122.0),
+                                                                  ("shoulder_pitch_", 146.0),
+                                                                  ("elbow_pitch_",    122.0),
+                                                                  ("wrist_pitch_",     25.0),
+                                                                  ("wrist_yaw_",       25.0)]
+                                                  for i in (ctrl_arm_id, held_arm_id)}
+                                                 | ({(rname, jn) : 11.0 for jn in gripper_joints}
+                                                    if gripper_type == "revolute" else {}),
             "max_reach_height" : 0.8,
             "disallowed_contact_links" : [ ],
             "terminating_contact_pairs" : [ ],
@@ -912,8 +929,7 @@ def get_kyon_args(robot_options : dict = {}):
             "feet_bottom_links" : feet_links,
             "ctrl_joints_stiffness" : ({"default": 500.0, (rname, ctrl_gripper_joint): parallel_gripper_stiffness}
                                        if parallel_gripper else 500.0),
-            "ctrl_joints_damping" : ({"default": 20.0, (rname, ctrl_gripper_joint): parallel_gripper_damping}
-                                     if parallel_gripper else 20.0),
+            "ctrl_joints_damping" : {"default": 20.0, (rname, ctrl_gripper_joint): gripper_damping},
             "mjx_opt_preset" : "faster",
             **dof_overrides,
             # Two points on the face of each jaw, 0.03m and 0.09m from where the jaw starts (0.02m and 0.07m
@@ -924,8 +940,7 @@ def get_kyon_args(robot_options : dict = {}):
                                          if parallelogram_gripper else
                                          [[(0.0,   -0.0145,  0.111,     0.0, 0.0, 0.0, 1.0), (0.0,   -0.0145,  0.171,     0.0, 0.0, 0.0, 1.0)],
                                           [(-0.067, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0), (-0.127, 0.0,    -0.0362125, 0.0, 0.0, 0.0, 1.0)]]),
-            "held_joints_damping" :   {"default": 50.0,
-                                       **({(rname, held_gripper_joint): parallel_gripper_damping} if parallel_gripper else {})},
+            "held_joints_damping" :   {"default": 50.0, (rname, held_gripper_joint): gripper_damping},
             "held_joints_stiffness" : {"default": 500.0,
                                        **({(rname, held_gripper_joint): parallel_gripper_stiffness} if parallel_gripper else {})},
             "table_height" : ("uniform", (0.001, 0.001)),

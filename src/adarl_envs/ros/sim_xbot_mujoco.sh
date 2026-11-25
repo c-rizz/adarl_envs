@@ -12,7 +12,6 @@ scene=${1:-grasp}
 [ $# -gt 0 ] && shift
 case $scene in
     grasp)      launcher=launch_kyon_grasp_mujoco.sh ;;
-    grasp_mjcf) launcher=launch_kyon_grasp_mujoco_mjcf.sh ;;
     loco)       launcher=launch_kyon_loco_mujoco.sh ;;
     *) echo "Unknown scene '$scene', use grasp, grasp_mjcf or loco" >&2; exit 1 ;;
 esac

@@ -20,6 +20,13 @@
     <arg name="camera_front_down" default="false" />
     <arg name="extra_xml_cmd" default=""/>
     <arg name="target_rtf" default=""/>
+    <!-- The command the URDF is compiled with, given the arguments above and then urdf_extra_args. The default
+         uses the installed kyon_urdf; launch_kyon_loco_mujoco.sh compiles the workspace one as adarl does. -->
+    <arg name="urdf_xacro_cmd" default="xacro $(find-pkg-share kyon_urdf)/urdf/kyon_robot.urdf.xacro"/>
+    <arg name="urdf_extra_args" default=""/>
+    <!-- The command kyon_mujoco.xml.xacro (actuators, options, cameras) is compiled with, given the arguments above.
+         The default uses the installed kyon_mujoco; launch_kyon_loco_mujoco.sh compiles the workspace one. -->
+    <arg name="cfg_xml_xacro_cmd" default="xacro $(find-pkg-share kyon_mujoco)/mjcf/kyon_mujoco.xml.xacro"/>
 
     <!-- Simulator wrapper parameters -->
     <arg name="enable_mjctl" default="false"/>
@@ -28,13 +35,13 @@
 
     <!-- Load the URDF/SRDF into the ROS Parameter Server -->
     <let name="urdf_command"
-        value="xacro $(find-pkg-share kyon_urdf)/urdf/kyon_robot.urdf.xacro floating_joint:=true upper_body:=$(var arms) legs:=$(var legs) sensors:=$(var sensors) payload:=$(var payload) varta:=$(var varta) dagana:=$(var dagana) feet:=$(var feet) wheels:=$(var wheels) steering_wheels:=$(var steering_wheels) ft_sensors:=$(var ft_sensors) velodyne:=$(var velodyne)" />
+        value="$(var urdf_xacro_cmd) floating_joint:=true upper_body:=$(var arms) legs:=$(var legs) sensors:=$(var sensors) payload:=$(var payload) varta:=$(var varta) dagana:=$(var dagana) feet:=$(var feet) wheels:=$(var wheels) steering_wheels:=$(var steering_wheels) ft_sensors:=$(var ft_sensors) velodyne:=$(var velodyne) camera_front_up:=$(var camera_front_up) camera_front_down:=$(var camera_front_down) $(var urdf_extra_args)" />
 
     <let name="srdf_command"
         value="xacro $(find-pkg-share kyon_srdf)/srdf/kyon.srdf.xacro floating_joint:=true upper_body:=$(var arms) legs:=$(var legs) sensors:=$(var sensors) payload:=$(var payload) dagana:=$(var dagana) feet:=$(var feet) wheels:=$(var wheels) steering_wheels:=$(var steering_wheels) ft_sensors:=$(var ft_sensors) velodyne:=$(var velodyne)" />
 
     <let name="cfg_xml_command"
-        value="xacro $(find-pkg-share kyon_mujoco)/mjcf/kyon_mujoco.xml.xacro floating_joint:=true upper_body:=$(var arms) legs:=$(var legs) sensors:=$(var sensors) payload:=$(var payload) varta:=$(var varta) dagana:=$(var dagana) feet:=$(var feet) wheels:=$(var wheels) steering_wheels:=$(var steering_wheels) ft_sensors:=$(var ft_sensors) velodyne:=$(var velodyne) camera_front_up:=$(var camera_front_up) camera_front_down:=$(var camera_front_down)" />
+        value="$(var cfg_xml_xacro_cmd) floating_joint:=true upper_body:=$(var arms) legs:=$(var legs) sensors:=$(var sensors) payload:=$(var payload) varta:=$(var varta) dagana:=$(var dagana) feet:=$(var feet) wheels:=$(var wheels) steering_wheels:=$(var steering_wheels) ft_sensors:=$(var ft_sensors) velodyne:=$(var velodyne) camera_front_up:=$(var camera_front_up) camera_front_down:=$(var camera_front_down)" />
 
     <let name="mjctl_flag" value="--remote-control-endpoint=tcp://127.0.0.1:5555" if="$(var enable_mjctl)"/>
     <let name="mjctl_flag" value="" unless="$(var enable_mjctl)"/>

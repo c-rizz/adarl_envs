@@ -10,7 +10,7 @@ from adarl.utils.utils import (LinkState, to_string_tensor, th_quat_rotate, th_q
                                distr_to_tensor, distr_minmax)
 from adarl.utils.dbg.dbg_checks import dbg_check_size, dbg_check, dbg_run
 import adarl.utils.utils
-from adarl.utils.vec_state_helper import ThBoxStateHelper, unnormalize, normalize
+from adarl.utils.vec_state_helper import ThBoxStateHelper, StateNoiseGenerator, unnormalize, normalize
 from adarl.utils.depth_sim import (INVALID_DEPTH, StereoDepthSimParams, stereo_depth_degradation,
                                    resize_depth_masked, stereo_camera_params,
                                    stereo_camera_hfov_degrees)
@@ -90,13 +90,22 @@ class GrapVecEnvInitArgs():
     max_reach_height : float
     use_depth_cam : bool
     observe_object_pose : bool = False
+    """Observe the object position and orientation. Mutually exclusive with observe_object_position."""
+    observe_object_position : bool = False
+    """Observe the object position only, without its orientation (the privileged group keeps both).
+    Mutually exclusive with observe_object_pose."""
+    noise_object_pos_ep_mustd_step_std : tuple[float, float, float] = (0.0, 0.0, 0.0)
+    """Error added to the object position observe_object_pose and observe_object_position observe, in meters, as
+    a camera-based estimate of it would have: each episode draws an offset per axis with the given mean and
+    standard deviation, each step adds gaussian noise around it with the last standard deviation. Only the
+    base group is affected, the privileged one keeps the true position."""
     observe_camera : bool = False
     use_gray_cam : bool = False
     """Observe a grayscale camera image. Grayscale is used anyway when use_depth_cam is not set;
     setting both stacks grayscale and depth as two separate image observations."""
     observe_initial_object_pose : bool = False
     allow_object_pose_placeholder : bool = False
-    """Let observe_object_pose and observe_initial_object_pose stay on with an adapter that cannot report
+    """Let observe_object_pose, observe_object_position and observe_initial_object_pose stay on with an adapter that cannot report
     the object pose (a real robot): the observation then carries the placeholder pose, the middle of the
     manipulation area. Off, such a configuration raises."""
     object_pose_from_adapter : bool = True
@@ -900,10 +909,14 @@ class GraspVecEnv(RobotVecEnv):
     def _build_state_helper(self, adapter : BaseVecJointImpedanceAdapter):
         super()._build_state_helper(adapter)
         init_args = self._grasping_conf.grasping_init_args
+        if init_args.observe_object_pose and init_args.observe_object_position:
+            raise ValueError("observe_object_pose and observe_object_position are mutually exclusive: the first "
+                             "observes the object position and orientation, the second the position only")
         if not self._object_pose_from_adapter:
-            if ((init_args.observe_object_pose or init_args.observe_initial_object_pose)
+            if ((init_args.observe_object_pose or init_args.observe_object_position or init_args.observe_initial_object_pose)
                     and not init_args.allow_object_pose_placeholder):
-                raise ValueError(f"observe_object_pose={init_args.observe_object_pose} and "
+                raise ValueError(f"observe_object_pose={init_args.observe_object_pose}, "
+                                 f"observe_object_position={init_args.observe_object_position} and "
                                  f"observe_initial_object_pose={init_args.observe_initial_object_pose}, but "
                                  f"object_pose_from_adapter is off, so the observation would carry the "
                                  f"placeholder pose. Turn them off, or set allow_object_pose_placeholder.")
@@ -954,6 +967,8 @@ class GraspVecEnv(RobotVecEnv):
             base_observable_fields += [ self.GRASPING_OBS.OBJECT_POS,
                                         self.GRASPING_OBS.OBJECT_ROT_X,
                                         self.GRASPING_OBS.OBJECT_ROT_Y]
+        elif self._grasping_conf.grasping_init_args.observe_object_position:
+            base_observable_fields += [ self.GRASPING_OBS.OBJECT_POS]
         if self._grasping_conf.grasping_init_args.observe_initial_object_pose:
             base_observable_fields += [ self.GRASPING_OBS.INITIAL_OBJ_POS,
                                         self.GRASPING_OBS.INITIAL_OBJ_ROT_X,
@@ -976,9 +991,26 @@ class GraspVecEnv(RobotVecEnv):
                                                             observable_fields=[f for f in self.GRASPING_OBS],
                                                             observable_subfields=None),
                                                             })
+        object_pos_noise = self._grasping_conf.grasping_init_args.noise_object_pos_ep_mustd_step_std
+        grasping_obs_base_noise = None
+        if self.GRASPING_OBS.OBJECT_POS in base_observable_fields and any(v != 0 for v in object_pos_noise):
+            grasping_obs_fields = [f for f in self.GRASPING_OBS]
+            object_pos_idx = grasping_obs_fields.index(self.GRASPING_OBS.OBJECT_POS)
+            # The generator's noise is normalized by dividing it by the field's range, while the observation is
+            # normalized to the normalization range: scaling by that range's width makes the noise in meters.
+            norm_min, norm_max = grasping_obs_state_helper._normalization_range
+            noise_scale = norm_max - norm_min
+            ep_mustd = th.zeros((2, len(grasping_obs_fields), 3))
+            ep_mustd[0, object_pos_idx] = object_pos_noise[0]*noise_scale
+            ep_mustd[1, object_pos_idx] = object_pos_noise[1]*noise_scale
+            step_std = th.zeros((len(grasping_obs_fields), 3))
+            step_std[object_pos_idx] = object_pos_noise[2]*noise_scale
+            grasping_obs_base_noise = StateNoiseGenerator(grasping_obs_state_helper, self._rng,
+                                                          episode_mu_std=ep_mustd, step_std=step_std,
+                                                          dtype=self._obs_dtype, device=self._th_device)
         self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_GRASPING_OBS,
                                                             grasping_obs_state_helper,
-                                                        obs_defs={"base":{"observable":True,"concatenate":True,"noise":None},
+                                                        obs_defs={"base":{"observable":True,"concatenate":True,"noise":grasping_obs_base_noise},
                                                                   "privileged":{"observable":True,"concatenate":True,"noise":None}})
 
         # The gripper velocities are not in the base group: only a simulation can report them, on a real

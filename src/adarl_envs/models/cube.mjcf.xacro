@@ -15,7 +15,12 @@
     <body name="$(arg name)" pos="$(arg xyz)">
       <inertial pos="0 0 0" mass="$(arg mass)" diaginertia="${inertia} ${inertia} ${inertia}"/>
       <freejoint name="$(arg name)_joint"/>
-      <geom name="$(arg name)_geom" type="box" size="${half_size} ${half_size} ${half_size}" rgba="$(arg rgba)"/>
+      <!-- Contacts as in the grasping env's (solve_grasp_env.py's mjx_geom_overrides): the default solref time constant
+           (0.02s) makes the 0.1kg cube's contacts soft enough for the jaws to sink centimetres into it, 0.004s is still
+           above 2 sim steps. Torsional friction (condim 4). The higher priority makes the cube's solref, condim and
+           friction the ones used in all its contacts. -->
+      <geom name="$(arg name)_geom" type="box" size="${half_size} ${half_size} ${half_size}" rgba="$(arg rgba)"
+            solref="0.004 1" priority="1" condim="4" friction="1 0.03 0.0001"/>
     </body>
   </worldbody>
 

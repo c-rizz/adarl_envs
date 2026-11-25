@@ -35,9 +35,10 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     # Standing upright on the rear legs the pelvis is much higher off the ground, and the robot tips
     # over much more easily than the quadruped
     is_humanoid = args["robot"].lower() == "kyon_humanoid"
-    humanoid_feet = is_humanoid and args["feet"] # the humanoid stands on the contact spheres unless asked for feet
-    humanoid_height = 1.055 if humanoid_feet else 0.955 # it stands taller on the feet, they make the legs longer
-    spawn_clearance_z = humanoid_height if is_humanoid else 0.493 # clearance of the main body link above the local ground at spawn
+    feet = args["feet"] # flat feet instead of the contact spheres
+    humanoid_height = 1.055 if feet else 0.955 # it stands taller on the feet, they make the legs longer
+    kyon_height = 0.519 if feet else 0.493 # on the feet the quadruped stands 0.026m higher, measured with the homing pose
+    spawn_clearance_z = humanoid_height if is_humanoid else kyon_height # clearance of the main body link above the local ground at spawn
     if world == "pyramids":
         terminal_gravity_angle = 60 * math.pi / 180.0
     elif is_humanoid:
@@ -50,6 +51,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     r = 1.0 # randomization strength
     n = 1.0 # noise strength
     p = 1.0 # penalties strength
+    t = 1.5 # tracking strength
     eps = 0 #1e-6 # For disabled things (but no zero, so I can still see how they would behave)
     heightmap_obs = ["privileged.heightmap"] if args["heightmap"] else []
     env_builder_args = {
@@ -71,7 +73,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "fail_on_safety" : False,
         "frame_stack_length" : 3,
         "goal_err_smoothing_halflife_sec" : 0.05,
-        "goal_height_minmax" : {"kyon" : [0.493,0.493],
+        "goal_height_minmax" : {"kyon" : [kyon_height,kyon_height],
                                 "kyon_humanoid" : [humanoid_height,humanoid_height], # standing upright on the rear legs
                                 "go1" : [0.30,0.30],
                                 "centauro" : [0.79,0.79],
@@ -100,7 +102,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "mode" : mode,
         "no_infos" : False,
         "noise_abs_obs_angvel_ep_mustd_step_std" :      [0.0, 0.02*n,  0.1*n],
-        "noise_abs_obs_gravity_ep_mustd_step_std" :     [0.0, 0.0*n,   0.1*n],
+        "noise_abs_obs_gravity_ep_mustd_step_std" :     [0.0, 0.001*n, 0.01*n],
         "noise_abs_obs_joints_pve_ep_mustd_step_std" :  [0.0, 0.001*n, 0.1*n],
         "noise_abs_obs_linacc_ep_mustd_step_std" :      [0.0, 0.0,     0.0],
         "noise_abs_obs_linvel_ep_mustd_step_std" :      [0.0, 0.0,     0.0],
@@ -139,8 +141,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_feet_step_height_weight" :          0.5,
         "reward_heading_velocity_weight" :          eps,
         "reward_heading_weight" :                   eps,
-        "reward_health_weight" :                    0.3,
-        "reward_height_position_weight" :           0.5,
+        "reward_health_weight" :                    0.1,
+        "reward_height_position_weight" :           0.5*t,
         "reward_height_velocity_weight" :           0.1,
         "reward_joint_acc_on_vel_weight" :          eps,
         "reward_joint_acceleration_weight" :        eps,
@@ -168,12 +170,13 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_scale_nolength":                    0.01,
         "reward_slip_weight" :                      1.0,
         "reward_superweight_joint_penalties" :      1.0,
-        "reward_tracking_weight" :                  1.0,
-        "reward_yaw_vel_tracking_weight" :          1.0,
+        "reward_tracking_weight" :                  1.0*t,
+        "reward_yaw_vel_tracking_weight" :          1.0*t,
         "robot_model" : args["robot"],
         "robot_options" : {
             "enable_arms" : args["arms"],
-            "feet" : humanoid_feet
+            "control_arms" : False, # with --arms, the arms are present but held at homing by the env
+            "feet" : feet
         },
         "safety_cooldown_halflife_sec" : 1.0,
         "saturate_jimp_posref_limits" : False,
@@ -396,8 +399,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                                                 "eval_configuration" : eval_configurations},
                                                     target_entropy_factor = None,
                                                     actor_log_std_init = -2.0,
-                                                    actor_observation_filter=["base.vec","base.last_action_raw"],
-                                                    critic_observation_filter=["base.vec","base.last_action_raw","privileged.vec", "base.reward_weights"]+heightmap_obs,
+                                                    actor_observation_filter=["base.vec"],#,"base.last_action_raw"],
+                                                    critic_observation_filter=["base.vec","privileged.vec","base.reward_weights"]+heightmap_obs,
                                                     target_entropy_factor_annealing=annealer.anneal,
                                                     action_reference_obs_key=None, #"base.last_action_raw",
                                                     actor_weight_decay=1e-5,
@@ -523,7 +526,7 @@ if __name__ == "__main__":
     ap.add_argument("--mode", default="mjx", type=str, help="Simulator to use ('mjx'/'pybullet')")
     ap.add_argument("--robot", default="kyon", type=str, help="Which robot to use")
     ap.add_argument("--arms", default=False, action='store_true', help="Enable arms")
-    ap.add_argument("--feet", default=False, action='store_true', help="Stand the humanoid on the flat feet instead of the contact-sphere legs (kyon_humanoid only)")
+    ap.add_argument("--feet", default=False, action='store_true', help="Stand on the flat feet instead of the contact-sphere legs")
     ap.add_argument("--position_delta", default=False, action='store_true', help="Actions are joint position deltas from the last reference, as in solve_grasp_env")
     ap.add_argument("--heightmap", default=False, action='store_true', help="Give the critic a map of the terrain around the robot")
     ap.add_argument("--no-wandb", default=False, action='store_true', help="Disable Weight&Biases")

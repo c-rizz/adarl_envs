@@ -10,7 +10,7 @@
     <arg name="sensors" default="false" />
     <arg name="payload" default="false" />
     <arg name="dagana" default="false" />
-    <arg name="feet" default="true" />
+    <arg name="feet" default="false" />
     <arg name="wheels" default="false" />
     <arg name="steering_wheels" default="false" />
     <arg name="varta" default="true" />

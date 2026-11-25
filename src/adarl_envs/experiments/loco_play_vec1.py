@@ -27,24 +27,35 @@ import math
 from rreal.algorithms.hardcoded_policies import FixedPolicy, SinPolicy, RandPolicy
 
 
-def get_home_action(env, robot : str, device):
+def get_home_action(env, robot : str, device, robot_options : dict = {}):
     base_env = env.get_runner().get_base_env()
     if isinstance_noimport(base_env, "RobotVecEnv"):
-        home_jpose = robot_args_registry[robot]()["homing_joint_position_references"]
+        home_jpose = robot_args_registry[robot](robot_options=robot_options)["homing_joint_position_references"]
         stiffness = 400
         damping = 10
         home_pvesd = {k:[v, 0.0, 0.0, stiffness, damping] for k,v in home_jpose.items()}
         # pvesd_to_action returns (vec_size, action_dim); take the single env's action so the
         # shape matches the sim branch (action_dim,) and get_act_range().
-        home_action = base_env._action_helper.pvesd_to_action(home_pvesd)[0]
         action_len = base_env._action_helper.single_action_len()
+        if base_env._action_helper._control_mode == base_env._action_helper.CONTROL_MODES.POSITION_DELTA:
+            # the action is a step from the last reference, staying put is no step
+            home_action = th.zeros((action_len,), device=device)
+        else:
+            home_action = base_env._action_helper.pvesd_to_action(home_pvesd)[0]
     else:
         action_len = 12
         home_action = th.zeros((action_len,), device=device)
     return home_action, action_len
 
 
-def get_act_range(robot : str, device):
+def get_act_range(env, robot : str, device):
+    base_env = env.get_runner().get_base_env()
+    if robot == "kyon" and isinstance_noimport(base_env, "RobotVecEnv"):
+        # By joint name: the actions are not always the 12 leg joints in model order (the feet add the
+        # ankles, with held arms the joints come in homing order)
+        per_joint_type = {"hip_roll": 0.0, "hip_pitch": -0.1, "knee_pitch": 0.17, "ankle_pitch": 0.1}
+        return th.as_tensor([next(r for jt,r in per_joint_type.items() if jn.startswith(jt))
+                             for _,jn in base_env._action_helper._joints], device = device)
     if robot == "kyon_arms":
         hx, hy, ky = 0.0, 0.1, 0.17
         act_range = th.as_tensor([   hx, -hy,  ky,
@@ -75,14 +86,14 @@ def get_act_range(robot : str, device):
                                     hx, -hy,  ky],device = device)
     return act_range
 
-def build_fixed_policy(env, robot : str, scale : float = 0.0, device : th.device = th.device("cpu")):
-    home_action, _ = get_home_action(env, robot, device)
+def build_fixed_policy(env, robot : str, scale : float = 0.0, device : th.device = th.device("cpu"), robot_options : dict = {}):
+    home_action, _ = get_home_action(env, robot, device, robot_options)
     return FixedPolicy(  cmd = home_action)
 
-def build_sin_policy(env, robot : str, scale : float = 0.0, device = th.device("cpu")):
-    home_action, action_len = get_home_action(env, robot, device)
+def build_sin_policy(env, robot : str, scale : float = 0.0, device = th.device("cpu"), robot_options : dict = {}):
+    home_action, action_len = get_home_action(env, robot, device, robot_options)
     speed = 0.8 if robot!="go1" else 0.5
-    act_range = get_act_range(robot, device)
+    act_range = get_act_range(env, robot, device)
     return SinPolicy(  act_scale=act_range*scale,
                         act_offset=home_action,
                         act_speed=th.as_tensor([speed], device = device),
@@ -90,7 +101,7 @@ def build_sin_policy(env, robot : str, scale : float = 0.0, device = th.device("
                         dt=0.05)
 
 def build_rand_policy(env, robot : str, scale : float = 0.0, device : th.device = th.device("cpu")):
-    act_range = get_act_range(robot, device)
+    act_range = get_act_range(env, robot, device)
     return RandPolicy( act_scale=act_range*scale,
                         action_size=env.get_runner().get_base_env()._action_helper.single_action_len())
 
@@ -116,6 +127,12 @@ robot_heights = {   "kyon" : [0.493,0.493],
                     "go1" : [0.30,0.30],
                     "centauro" : [0.79,0.79],
                     }
+
+def get_robot_heights(args) -> list[float]:
+    """Min and max commanded pelvis height. On the flat feet kyon stands 0.026m higher, as in loco_kyon --feet."""
+    if args["robot"].lower() == "kyon" and args["feet"]:
+        return [0.519,0.519]
+    return robot_heights.get(args["robot"].lower(), [0.5,0.5])
 
 
 
@@ -159,13 +176,13 @@ def adarl_builder_and_args(args):
         "goal_yaw_minmax" : (-math.pi, math.pi),
         "goal_yaw_vel_minmax" : (-1.0, 1.0),
         "goal_yaw_vel_zero_ratio" : 0.25,
-        "goal_height_minmax" : robot_heights.get(args["robot"].lower(), [0.5,0.5]),
+        "goal_height_minmax" : get_robot_heights(args),
         "held_joints_damping" :   {("centauro","twisting_pelvis_joint"):5.0,
                                    ("centauro","j_wheel_1"):50.0,
                                    ("centauro","j_wheel_2"):50.0,
                                    ("centauro","j_wheel_3"):50.0,
                                    ("centauro","j_wheel_4"):50.0,
-                                    "default": 500.0},
+                                    "default": 10.0}, # as in loco_kyon: at 500 the light kyon wrists shake and fall
         "held_joints_stiffness" : {("centauro","twisting_pelvis_joint"):2000.0,
                                    ("centauro","j_wheel_1"):0.0,
                                    ("centauro","j_wheel_2"):0.0,
@@ -207,7 +224,7 @@ def adarl_builder_and_args(args):
         "quiet" : False,
         "randomization_recycle_init_pose" : True,
         "randomized_initial_joint_pose_range" : 0.3,
-        "randomized_homing_body_position_minmax_xyz" : ((-6, -18, 0.45), (102, 18, 0.55)), # per-env spawn: x,y over the pyramid field, z is clearance above the local ground
+        "randomized_homing_body_position_minmax_xyz" : ((0, 0, get_robot_heights(args)[0]-0.043), (0, 0, get_robot_heights(args)[1]+0.057)), # spawn at the origin, in view of the gui camera; z is clearance above the local ground
         "randomized_com_xyz_diff_distribution" : ("normal",([0.,0.,0.],[0.10*r,0.02*r,0.02*r])),
         "randomized_dof_armature_ratios" :      ("uniform", [0.1*r,10.0*r]),
         "randomized_dof_damping_ratios":        ("uniform", [0.1*r,10.0*r]),
@@ -260,6 +277,9 @@ def adarl_builder_and_args(args):
         "reward_yaw_vel_tracking_weight" :          1.0,
         "robot_model" : args["robot"],
         "robot_options" : {
+            "enable_arms" : args["arms"],
+            "control_arms" : False, # as in loco_kyon --arms: present, held at homing by the env
+            "feet" : args["feet"],
         },
         "safety_cooldown_halflife_sec" : 1.0,
         "saturate_jimp_posref_limits" : False,
@@ -438,11 +458,11 @@ def play(seed, folderName, run_id, args,
         except Exception as e:
             ggLog.warn(f"Could not compare env args with trained model: {type(e)}: {e}")
     elif control_mode=="fixed":
-        model = build_fixed_policy(env = env, robot=robot, device= env_device)
+        model = build_fixed_policy(env = env, robot=robot, device= env_device, robot_options=env_builder_args["robot_options"])
     elif control_mode=="random":
         model = build_rand_policy(env=env, robot=robot, scale=1.0, device = env_device)
     elif control_mode == "sine":
-        model = build_sin_policy(env, robot=robot, scale = 1.0, device = env_device)
+        model = build_sin_policy(env, robot=robot, scale = 1.0, device = env_device, robot_options=env_builder_args["robot_options"])
     else:
         raise RuntimeError(f"Unknown control mode '{control_mode}'")
 
@@ -496,7 +516,7 @@ def play(seed, folderName, run_id, args,
                 break
             obs : TensorTree[th.Tensor]
 
-            minmax_height = robot_heights.get(args["robot"].lower(), [0.5,0.5])
+            minmax_height = get_robot_heights(args)
             h = sum(minmax_height)/2
 
             if interactive:
@@ -714,6 +734,8 @@ if __name__ == "__main__":
     ap.add_argument("--gamepad-addr", default="tcp://localhost:5666", type=str, help="joyzmq gamepad publisher address to connect to for interactive teleop")
     ap.add_argument("--speed-scale", default=0.5, type=float, help="Scale the linvel speed command by this factor")
     ap.add_argument("--position-delta", default=False, action='store_true', help="Actions are joint position deltas from the last reference, as in loco_kyon --position_delta")
+    ap.add_argument("--arms", default=False, action='store_true', help="The arms are present, held at homing by the env, as in loco_kyon --arms")
+    ap.add_argument("--feet", default=False, action='store_true', help="Stand on the flat feet instead of the contact-sphere legs, as in loco_kyon --feet")
 
     ap.set_defaults(feature=True)
     args = vars(ap.parse_args())

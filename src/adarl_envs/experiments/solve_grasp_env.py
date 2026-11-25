@@ -44,6 +44,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         raise RuntimeError(f"Unknown mode '{mode}'")
 
     obs_cam = not args["no_obs_cam"]
+    # Without the camera the policy observes the object: its position and orientation, or with this off its position only
+    observe_object_orientation = False
     use_depth_cam = True
     use_gray_cam = False
     # Grayscale is used anyway when depth is off (mirrors GraspVecEnv._camera_modalities). Each
@@ -94,7 +96,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "neutral_body_height" : 0.45,
         "reward_safety_weight" : 0.0,
         "target_object_link" : ("cube","cube"),
-        "observe_object_pose" : not obs_cam,
+        "observe_object_pose" : not obs_cam and observe_object_orientation,
+        "observe_object_position" : not obs_cam and not observe_object_orientation,
         "observe_initial_object_pose" : False,
         "noise_action_delay_mustd_std" : (0.008, 0.005*n, 0.0025*n),
         "noise_action_mustd" : (0.0, 0.0),
@@ -115,7 +118,11 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "goal_yaw_minmax" : (-math.pi, math.pi),
         "goal_yaw_vel_zero_ratio" : 0.25,
         "goal_yaw_vel_minmax" : (-1.0, 1.0),
-        "held_joints_damping" : 50.0,
+        # The revolute dagana's clamp has a small inertia: with 50 its explicit impedance damping is unstable (see
+        # revolute_gripper_damping in grasp_builder's get_kyon_args)
+        "held_joints_damping" : {"default" : 50.0}
+                                | ({("kyon", f"dagana_{i}_clamp_joint") : 3.0 for i in (1,2)}
+                                   if args["robot"]=="kyon" and kyon_gripper_type != "parallel" else {}),
         "held_joints_stiffness" : 50.0,
         "history_length_action_smoothed" : 0,
         "history_length_action_raw" : 1,
@@ -137,11 +144,13 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "step_min_good_air_duration" : 0.1,
         "mode" : mode,
         "noise_abs_obs_angvel_ep_mustd_step_std" :      [0.0, 0.02*n,  0.1*n],
-        "noise_abs_obs_gravity_ep_mustd_step_std" :     [0.0, 0.0*n,   0.1*n],
+        "noise_abs_obs_gravity_ep_mustd_step_std" :     [0.0, 0.001*n, 0.01*n],
         "noise_abs_obs_joints_pve_ep_mustd_step_std" :  [0.0, 0.001*n, 0.1*n],
         "noise_abs_obs_linacc_ep_mustd_step_std" :      [0.0, 0.0,     0.0],
         "noise_abs_obs_linvel_ep_mustd_step_std" :      [0.0, 0.0,     0.0],
         "noise_abs_obs_posz_ep_mustd_step_std" :        [0.0, 0.0,     0.0],
+        # Error of the observed object position, in meters, as from a camera-based estimate
+        "noise_object_pos_ep_mustd_step_std" :          [0.0, 0.005*n, 0.003*n],
         "observe_full_robot_state" : False,
         "offset_envs_ep_starts" : False,
         "posref_safety_delta_check_dt" : 0.05 if args["robot"]=="kyon" else None, # as /xbot/hal/joint_safety/delta_check_dt in xbotcore_kyon_ros2.yaml
@@ -163,8 +172,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "randomized_light_tilt_deg" : ("uniform", [-30.0*v,30.0*v]),
         "randomized_light_intensity" : ("uniform", [0.5*v,1.5*v]), # needs mujoco 3.17
         "randomized_light_ambient" : ("uniform", [0.5*v,2.0*v]), # needs mujoco 3.17
-        "randomized_camera_pos_m" : ("uniform", [-0.005*v,0.005*v]),
-        "randomized_camera_rot_deg" : ("uniform", [-2.0*v,2.0*v]),
+        "randomized_camera_pos_m" : ("uniform", [-0.001*v,0.001*v]),
+        "randomized_camera_rot_deg" : ("uniform", [-1.0*v,1.0*v]),
         "image_brightness" : ("uniform", [-0.15*v,0.15*v]),
         "image_contrast" : ("uniform", [0.7*v,1.3*v]),
         "image_gamma" : ("uniform", [0.7*v,1.4*v]),
@@ -194,8 +203,12 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "posref_err_history_length" : 3,
         # Torsional friction (condim 4) between the gripper jaws and the cube. Geoms are named
         # <model>#<urdf collision name>, and the values must have the exact type of the geom's field.
+        # The cube's contacts are also stiffer: with the default solref time constant (0.02s) the 0.1kg cube's
+        # contacts are soft enough for the jaws to sink centimetres into it. 0.004s is still above 2 sim steps
+        # (1/1024s each). The higher priority makes the cube's solref, and its friction, the ones used in all its contacts.
         "mjx_geom_overrides" : {
-            geom : {"condim" : 4, "friction" : np.array([1.0, 0.03, 0.0001])} # sliding, torsional, rolling
+            geom : {"condim" : 4, "friction" : np.array([1.0, 0.03, 0.0001]), # sliding, torsional, rolling
+                    **({"solref" : np.array([0.004, 1.0]), "priority" : 1} if geom == "cube#collision" else {})}
             for geom in ["cube#collision"]
                         + ([f"kyon#dagana_1_{part}_collision" for part in ("base_jaw", "claw_jaw")
                                                                              + (("base_tip", "claw_tip") if dagana_teeth and kyon_gripper_type == "revolute" else ())]

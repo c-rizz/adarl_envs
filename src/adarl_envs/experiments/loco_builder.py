@@ -657,7 +657,7 @@ def kyon_revolute_dof_overrides(rname : str = "kyon") -> dict[str, dict]:
         "motor_b":      ((0.472, 5.1,  2.75), [f"shoulder_pitch_{i}" for i in (1,2)]),
         "motor_c":      ((0.382, 6.75, 3.2),  [f"{jn}{i}" for jn in ["shoulder_yaw_", "elbow_pitch_"] for i in (1,2)]),
         "motor_d":      ((0.078, 0.7,  1.0),  [f"{jn}{i}" for jn in ["wrist_pitch_", "wrist_yaw_"] for i in (1,2)]),
-        "motor_dagana": ((0.078, 0.7,  1.0),  [f"dagana_{i}_clamp_joint" for i in (1,2)]),
+        "motor_dagana": ((0.00353, 0.7, 1.0), [f"dagana_{i}_clamp_joint" for i in (1,2)]),
         "kyon_leg":     ((0.25,  1.8,  5.0),  [f"{jn}{i}" for jn in ["hip_roll_", "hip_pitch_", "knee_pitch_"] for i in range(1,5)]),
         "kyon_ankle":   ((0.4,   3.0,  5.0),  [f"ankle_yaw_{i}" for i in range(1,5)]),
         "kyon_wheel":   ((0.1,   0.01, 0.01), [f"wheel_joint_{i}" for i in range(1,5)]),
@@ -678,8 +678,8 @@ def get_kyon_args(robot_options : dict = {}):
     enable_arms = robot_options.get("enable_arms", False)
     # Flat feet instead of the contact spheres: the wheeled leg with a triangular foot plate where the
     # wheel goes, touching the ground with two spheres, and the wheel motor driving an ankle pitch joint.
-    # NOTE: the quadruped homing below was measured with the contact-sphere legs and is not retuned for
-    # this (the legs get 0.068m longer), the humanoid config is the one that uses it.
+    # NOTE: the quadruped homing joint pose below was measured with the contact-sphere legs and is not
+    # retuned for this. With the ankles below, in that pose the feet put the pelvis 0.026m higher.
     feet = robot_options.get("feet", False)
     # hip_pitch = -0.8727 # = -50/180*3.14159
     # hip_roll =   0.0349 # = 2/180*3.14159
@@ -702,7 +702,7 @@ def get_kyon_args(robot_options : dict = {}):
     hip_pitch = -0.70 # = -50/180*3.14159
     hip_roll =   0.02 # = 2/180*3.14159
     knee =      -1.4 # = -90/180*3.14159
-    height = 0.493
+    height = 0.519 if feet else 0.493
     # These are correct for stiffness=500
     homing = {  ("kyon","hip_roll_3") :    0.0955,
                 ("kyon","hip_roll_4") :   -0.0953,
@@ -763,16 +763,17 @@ def get_kyon_args(robot_options : dict = {}):
     j_vel_ctrl_lim = j_vel_phys_lim*0.9
     j_eff_ctrl_lim = j_eff_phys_lim*0.9
     # The ankles are driven by the wheel motor, which is weaker and faster than the leg ones
-    ankle_vel_ctrl_lim = 30.0*0.9
-    ankle_eff_ctrl_lim = 100.0*0.9
+    # (motorWheel_velocity and motorWheel_effort in kyon_urdf/urdf/parts/limits.urdf.xacro)
+    ankle_vel_ctrl_lim = 24.0*0.9
+    ankle_eff_ctrl_lim = 25.0*0.9
     ankle_joints = [("kyon",f"ankle_pitch_{i}") for i in range(1,5)]
 
     if enable_arms:
         generic_arm_joint_names = ["shoulder_yaw_", "shoulder_pitch_", "elbow_pitch_", "wrist_pitch_", "wrist_yaw_"]
         left_arm_joints =  [("kyon", f"{jn}1") for jn in generic_arm_joint_names]
         right_arm_joints = [("kyon", f"{jn}2") for jn in generic_arm_joint_names]
-        left_arm_homing =  [0.0,  1,  2,  1, 0.0]  # shoulder_yaw, shoulder_pitch, elbow_pitch, wrist_pitch, wrist_yaw
-        right_arm_homing = [0.0, -1, -2, -1, 0.0]  # shoulder_yaw, shoulder_pitch, elbow_pitch, wrist_pitch, wrist_yaw
+        left_arm_homing =  [0.0,  1.2,  2.4,  0.4, 0.0]  # shoulder_yaw, shoulder_pitch, elbow_pitch, wrist_pitch, wrist_yaw
+        right_arm_homing = [-1*v for v in left_arm_homing]  # shoulder_yaw, shoulder_pitch, elbow_pitch, wrist_pitch, wrist_yaw
         left_arm_pos = {j: v for j,v in zip(left_arm_joints, left_arm_homing)}
         dagana_left_pos = {("kyon","dagana_1_clamp_joint") : 0.1}
         right_arm_pos = {j: v for j,v in zip(right_arm_joints, right_arm_homing)}
@@ -789,9 +790,19 @@ def get_kyon_args(robot_options : dict = {}):
         homing.update(dagana_right_pos)
 
     if feet:
-        ankle_homing = {jn:0.0 for jn in ankle_joints}
+        # Ankle angles that put the sole flat on the ground with the legs in the homing pose: at 0 the
+        # foot follows the shin and stands on the heel, toe up. The sign follows the leg mirroring.
+        ankle_homing = {("kyon","ankle_pitch_1") : -0.945,
+                        ("kyon","ankle_pitch_2") :  0.915,
+                        ("kyon","ankle_pitch_3") : -0.964,
+                        ("kyon","ankle_pitch_4") :  0.928}
         homing.update(ankle_homing)
         homing_ref.update(ankle_homing)
+
+    controlled_joints = [JOINT_FILTERS.ALL_REVOLUTE]
+    if enable_arms and not robot_options.get("control_arms", True):
+        # The arms are there, but out of the action space: the env holds them at their homing pose
+        controlled_joints = [jn for rn,jn in homing.keys() if not jn.startswith(("shoulder_","elbow_","wrist_","dagana_"))]
 
     j_pos_ctrl_lims = {k:np.array([-1.0,1.0])*joint_pos_ctrl_range(k)+homing[k] for k in homing.keys()}
     j_vel_ctrl_lims = {k:(ankle_vel_ctrl_lim if k in ankle_joints else j_vel_ctrl_lim) for k in homing.keys()}
@@ -805,7 +816,8 @@ def get_kyon_args(robot_options : dict = {}):
     if feet:
         # the foot plate is what collides, the contact link is the frame at the center of the sole
         feet_links         = [('kyon', f'foot_{i}') for i in range(1,5)]
-        feet_bottom_links  = [('kyon', f'contact_{i}') for i in range(1,5)]
+        feet_bottom_links  = feet_links
+        # feet_bottom_links  = [('kyon', f'contact_{i}') for i in range(1,5)]
     else:
         feet_links  = [ ('kyon', 'contact_1'),
                         ('kyon', 'contact_2'),
@@ -829,7 +841,7 @@ def get_kyon_args(robot_options : dict = {}):
             "randomized_homing_body_position_minmax_xyz" : ((0.,0.,height-0.1),(0.,0.,height+0.1)),
             "disallowed_contact_links" : [ ],
             "terminating_contact_pairs" : [ ],
-            "controlled_joints" : [JOINT_FILTERS.ALL_REVOLUTE],
+            "controlled_joints" : controlled_joints,
             "randomized_dof_armature_joints" : [JOINT_FILTERS.ALL_REVOLUTE],
             "randomized_dof_damping_joints" : [JOINT_FILTERS.ALL_REVOLUTE],
             "randomized_dof_frictionloss_joints" : [JOINT_FILTERS.ALL_REVOLUTE],

@@ -147,10 +147,10 @@ def grasp_builder_and_args(args : dict[str,Any]):
     # Must be the step length the policy was trained with (solve_grasp_env.py): it sets the control
     # rate, and the time the frame stack spans.
     step_length_sec = 40/1024  # use multiples of 1/1024 to keep it representable in binary (so we can step precisely)
-    max_steps_per_episode = 150 #int(ep_duration_sec/step_length_sec)
+    max_steps_per_episode = 200 #int(ep_duration_sec/step_length_sec)
     # Must be the gripper the policy was trained with (solve_grasp_env.py); on xbot, the one the simulator or
     # the robot has (launch_kyon_grasp_mujoco.sh)
-    kyon_gripper_type = "parallel" # "revolute"/"parallel", see gripper_type in get_kyon_args
+    kyon_gripper_type = "revolute" # "revolute"/"parallel", see gripper_type in get_kyon_args
     mode = args["mode"].lower()
     realworld = mode == "xbot-zmq"
 
@@ -199,7 +199,8 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "reward_safety_weight" : 0.0,
         "target_object_link" : ("cube","cube"),
         "observe_camera" : obs_cam,
-        "observe_object_pose" : not obs_cam,
+        "observe_object_pose" : not obs_cam and not args["obs_object_position_only"],
+        "observe_object_position" : not obs_cam and args["obs_object_position_only"],
         "observe_initial_object_pose" : False,
         # On the robot the object pose is not known: without the camera the policy observes the placeholder
         "allow_object_pose_placeholder" : not obs_cam,
@@ -228,7 +229,11 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "goal_yaw_minmax" : (-math.pi, math.pi),
         "goal_yaw_vel_zero_ratio" : 0.25,
         "goal_yaw_vel_minmax" : (-1.0, 1.0),
-        "held_joints_damping" : 50.0,
+        # The revolute dagana's clamp has a small inertia: with 50 its explicit impedance damping is unstable (see
+        # revolute_gripper_damping in grasp_builder's get_kyon_args)
+        "held_joints_damping" : {"default" : 50.0}
+                                | ({("kyon", f"dagana_{i}_clamp_joint") : 3.0 for i in (1,2)}
+                                   if args["robot"]=="kyon" and kyon_gripper_type != "parallel" else {}),
         "held_joints_stiffness" : 50.0,
         "history_length_action_smoothed" : 0,
         "history_length_action_raw" : 1,
@@ -255,6 +260,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "noise_abs_obs_linacc_ep_mustd_step_std" :      [0.0, 0.0,     0.0],
         "noise_abs_obs_linvel_ep_mustd_step_std" :      [0.0, 0.0,     0.0],
         "noise_abs_obs_posz_ep_mustd_step_std" :        [0.0, 0.0,     0.0],
+        "noise_object_pos_ep_mustd_step_std" :          [0.0, 0.005*n, 0.003*n],
         "observe_full_robot_state" : False,
         "offset_envs_ep_starts" : False,
         "posref_safety_delta_check_dt" : 0.05 if args["robot"]=="kyon" else None, # as /xbot/hal/joint_safety/delta_check_dt in xbotcore_kyon_ros2.yaml
@@ -287,9 +293,12 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "playground_style_reward" : False,
         "extrinsics_only_privileged" : False,
         "posref_err_history_length" : 3,
-        # "mjx_geom_overrides" : {
-        #     "cube" : {"friction" : [2.0,0.001,0.0005]}
-        # },
+        # Stiffer cube contacts: with the default solref time constant (0.02s) the 0.1kg cube's contacts are soft
+        # enough for the jaws to sink centimetres into it. 0.004s is still above 2 sim steps (1/2048s each).
+        # The higher priority makes the cube's solref the one used in all its contacts (frictions are all equal).
+        "mjx_geom_overrides" : {
+            "cube#collision" : {"solref" : np.array([0.004, 1.0]), "priority" : 1}
+        },
         "mjx_opt_preset" : "mujoco_default",
         "mjx_opt_override" : {"impratio" : 1.0,
                             #   "ccd_iterations" : 50
@@ -301,7 +310,8 @@ def grasp_builder_and_args(args : dict[str,Any]):
             # exists when the head cameras are part of the model.
             "spawn_zed_cameras" : True,
             "gripper_type" : kyon_gripper_type,
-            "dagana_teeth" : False
+            "dagana_teeth" : True,
+            "dagana_model" : "boxy_slim"
         },
         "mjx_warp_nccdmax" : 20,
         "mjx_warp_disabled_overflow_warnings" : 1 << 9 | 1 << 10, # solver and linesearch iterations, printed at every step on the pyramids
@@ -719,7 +729,8 @@ if __name__ == "__main__":
     ap.add_argument("--ignore-camera-fov-mismatch", default=False, action='store_true', help="If in xbot-zmq mode, only warn when the camera's field of view differs from the simulated one")
     ap.add_argument("--gamepad-addr", default="tcp://localhost:5666", type=str, help="joyzmq gamepad publisher address to connect to for interactive goal control")
     ap.add_argument("--no-obs-cam", default=False, action='store_true', help="Do not use observation camera")
-    ap.add_argument("--no-gray-cam", default=False, action='store_true', help="Observe only the depth image, without the grayscale one, as a policy trained with use_gray_cam=False")
+    ap.add_argument("--obs-object-position-only", default=False, action='store_true', help="Without the observation camera, observe the object position without its orientation, as a policy trained with observe_object_position")
+    ap.add_argument("--no-gray-cam",default=False, action='store_true', help="Observe only the depth image, without the grayscale one, as a policy trained with use_gray_cam=False")
 
     ap.set_defaults(feature=True)
     args = vars(ap.parse_args())

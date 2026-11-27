@@ -46,6 +46,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     obs_cam = not args["no_obs_cam"]
     # Without the camera the policy observes the object: its position and orientation, or with this off its position only
     observe_object_orientation = False
+    # Without the camera, observe the object position only while the head camera sees it, else the last seen one
+    object_position_needs_view = True and not obs_cam
     use_depth_cam = True
     use_gray_cam = False
     # Grayscale is used anyway when depth is off (mirrors GraspVecEnv._camera_modalities). Each
@@ -98,6 +100,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "target_object_link" : ("cube","cube"),
         "observe_object_pose" : not obs_cam and observe_object_orientation,
         "observe_object_position" : not obs_cam and not observe_object_orientation,
+        "object_position_needs_view" : object_position_needs_view,
         "observe_initial_object_pose" : False,
         "noise_action_delay_mustd_std" : (0.008, 0.005*n, 0.0025*n),
         "noise_action_mustd" : (0.0, 0.0),
@@ -107,7 +110,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "desired_foot_clearance" : 0.05,
         "enable_limits_safety" : True,
         "enable_posref_safety" : True,
-        "enable_rendering" : obs_cam,
+        "enable_rendering" : obs_cam or object_position_needs_view, # the head camera's depth tells what it sees
         "enable_reference_filter" : True,
         "fail_on_safety" : False,
         "frame_stack_length" : 3,

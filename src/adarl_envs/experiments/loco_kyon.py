@@ -138,7 +138,9 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_feet_air_time_weight" :             10.0,
         "reward_feet_ground_time_weight" :          eps,
         "reward_feet_on_ground_weight" :            0.5,
-        "reward_feet_step_height_weight" :          0.5,
+        "reward_feet_step_height_weight" :          0.0, # replaced by the feet clearance reward (it was 0.5)
+        "reward_feet_clearance_weight" :            0.5,
+        "feet_clearance_mode" :                     "envelope",
         "reward_heading_velocity_weight" :          eps,
         "reward_heading_weight" :                   eps,
         "reward_health_weight" :                    0.1,

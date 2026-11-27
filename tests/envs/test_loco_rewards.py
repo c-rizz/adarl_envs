@@ -202,34 +202,133 @@ class TestFeetStepHeight:
 
 
 class TestFeetClearance:
-    """Rewards the moving feet for being at the desired clearance above where they lifted off."""
+    """The "swing" feet clearance: moving feet are penalized for being off the desired clearance above where they lifted off."""
 
     LIFTOFF_Z = 0.3 # on a step, so that the height is not the world z
 
-    def _clearance(self, loco, height_offset : float, speed : float = 1.0, in_air : bool = True, moving : bool = True) -> float:
+    def _clearance(self, loco, height_offset : float, speed : float = 1.0, in_air : bool = True, moving : bool = True,
+                   liftoff_z : float = LIFTOFF_Z) -> float:
         env = loco.env
         target = env._loco_conf.init_args.desired_foot_clearance
         state = _stance_state(loco, moving=moving)
         _set_feet(loco, state, env.FEET_FIELDS.FEET_CONTACT, _first_foot(loco, 0.0 if in_air else 1.0, others=1.0))
-        _set_feet(loco, state, env.FEET_FIELDS.FEET_LIFTOFF_POS_Z, _first_foot(loco, self.LIFTOFF_Z))
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_LIFTOFF_POS_Z, _first_foot(loco, liftoff_z))
         _set_feet(loco, state, env.FEET_FIELDS.FEET_ABS_POS_Z, _first_foot(loco, self.LIFTOFF_Z + target + height_offset))
         _set_feet(loco, state, env.FEET_FIELDS.FEET_VEL_X, _first_foot(loco, speed))
         return sub_rewards(env, state)["feet_clearance"]
 
-    def test_highest_at_the_desired_clearance_above_the_liftoff(self, loco):
-        assert self._clearance(loco, 0.0) > self._clearance(loco, 0.05) > self._clearance(loco, 0.15)
+    def _standing(self, loco) -> float:
+        """The maximum: all feet still on the ground."""
+        return self._clearance(loco, 0.0, speed=0.0, in_air=False)
+
+    def test_standing_still_earns_the_maximum_whether_asked_to_move_or_not(self, loco):
+        standing = self._standing(loco)
+        assert standing > 0.0
+        assert self._clearance(loco, 0.0, speed=0.0, in_air=False, moving=False) == pytest.approx(standing)
+
+    def test_a_foot_moving_at_the_desired_clearance_above_the_liftoff_costs_nothing(self, loco):
+        assert self._clearance(loco, 0.0) == pytest.approx(self._standing(loco))
+        assert self._clearance(loco, 0.0, speed=3.0) == pytest.approx(self._standing(loco))
+
+    def test_moving_feet_off_the_clearance_cost_more_the_further_they_are(self, loco):
+        assert self._standing(loco) > self._clearance(loco, 0.05) > self._clearance(loco, 0.15)
         assert self._clearance(loco, 0.05) == pytest.approx(self._clearance(loco, -0.05))
 
-    def test_a_low_swinging_foot_still_earns_something(self, loco):
+    def test_stepping_down_costs_no_more_than_a_swing_at_the_liftoff_height(self, loco):
         target = loco.env._loco_conf.init_args.desired_foot_clearance
-        assert self._clearance(loco, -target*0.9) > 0.0
+        at_liftoff = self._clearance(loco, -target)
+        assert at_liftoff < self._standing(loco)
+        assert self._clearance(loco, -target - 0.15) == pytest.approx(at_liftoff)
 
-    def test_standing_still_earns_nothing(self, loco):
-        assert self._clearance(loco, 0.0, speed=0.0) == 0.0
-        assert self._clearance(loco, 0.0, in_air=False) == 0.0
+    def test_a_foot_off_the_clearance_costs_more_the_faster_it_moves(self, loco):
+        assert self._clearance(loco, -0.05, speed=0.0) == pytest.approx(self._standing(loco))
+        assert self._clearance(loco, -0.05, speed=0.2) > self._clearance(loco, -0.05, speed=1.0)
 
-    def test_zero_when_not_asked_to_move(self, loco):
-        assert self._clearance(loco, 0.0, moving=False) == 0.0
+    def test_a_sliding_foot_on_the_ground_is_penalized_whatever_its_last_liftoff(self, loco):
+        # the foot is on the ground, but its last liftoff was lower: it still counts as at height zero
+        target = loco.env._loco_conf.init_args.desired_foot_clearance
+        assert (self._clearance(loco, 0.0, speed=0.3, in_air=False, liftoff_z=self.LIFTOFF_Z - target)
+                < self._standing(loco))
+        assert self._clearance(loco, 0.0, speed=0.3, in_air=False, moving=False) < self._standing(loco)
+
+
+@pytest.fixture(scope="module")
+def loco_envelope(tmp_path_factory):
+    return build_loco_env(str(tmp_path_factory.mktemp("loco_envelope")),
+                          REWARD_WEIGHTS | {"feet_clearance_mode": "envelope"})
+
+
+class TestFeetClearanceEnvelope:
+    """The "envelope" feet clearance: each foot's horizontal speed is limited by its height above the liftoff,
+    scaled by the speed of the body point where the foot is."""
+
+    LIFTOFF_Z = 0.3 # on a step, so that the height is not the world z
+    BODY_SPEED = 0.5 # forward body velocity, with the body level
+
+    def _v_ref(self, loco, body_point_speed : float = BODY_SPEED) -> float:
+        a = loco.env._loco_conf.init_args
+        return a.feet_clearance_envelope_speed_mult*body_point_speed + a.feet_clearance_envelope_speed_offset
+
+    def _clearance(self, loco, height_fraction : float, speed : float, in_air : bool = True, moving : bool = True,
+                   liftoff_z : float = LIFTOFF_Z, body_speed : float = BODY_SPEED, yaw_rate : float = 0.0,
+                   foot_rel_x : float = 0.0) -> float:
+        env = loco.env
+        target = env._loco_conf.init_args.desired_foot_clearance
+        state = _stance_state(loco, moving=moving)
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_CONTACT, _first_foot(loco, 0.0 if in_air else 1.0, others=1.0))
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_LIFTOFF_POS_Z, _first_foot(loco, liftoff_z))
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_ABS_POS_Z, _first_foot(loco, self.LIFTOFF_Z + target*height_fraction))
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_VEL_X, _first_foot(loco, speed))
+        _set_feet(loco, state, env.FEET_FIELDS.FEET_REL_POS_X, _first_foot(loco, foot_rel_x))
+        ef = env.EXTRINSIC_FIELDS
+        extr = state[env.STATE_EXTRINSIC]
+        for field, value in [(ef.BODY_REL_LINVEL_X, body_speed), (ef.BODY_REL_LINVEL_Y, 0.0), (ef.BODY_REL_LINVEL_Z, 0.0),
+                             (ef.BODY_REL_ANGVEL_X, 0.0), (ef.BODY_REL_ANGVEL_Y, 0.0), (ef.BODY_REL_ANGVEL_Z, yaw_rate),
+                             (ef.BODY_REL_GRAVITY_X, 0.0), (ef.BODY_REL_GRAVITY_Y, 0.0), (ef.BODY_REL_GRAVITY_Z, -1.0)]:
+            extr[:, 0, field_index(env, env.STATE_EXTRINSIC, field), 0] = value
+        return sub_rewards(env, state)["feet_clearance"]
+
+    def test_the_allowed_speed_follows_the_body_speed(self, loco_envelope):
+        standing = self._standing(loco_envelope)
+        fast_swing = self._v_ref(loco_envelope, 1.0)
+        assert self._clearance(loco_envelope, 1.0, speed=fast_swing, body_speed=1.0) == pytest.approx(standing)
+        assert self._clearance(loco_envelope, 1.0, speed=fast_swing, body_speed=0.2) < standing
+
+    def test_turning_allows_more_speed_to_the_feet_far_from_the_body(self, loco_envelope):
+        standing = self._standing(loco_envelope)
+        # turning in place at 2 rad/s, a foot 0.4 m ahead of the body moves at 0.8 m/s with it
+        swing = self._v_ref(loco_envelope, 0.8)
+        assert self._clearance(loco_envelope, 1.0, speed=swing, body_speed=0.0, yaw_rate=2.0, foot_rel_x=0.4) == pytest.approx(standing)
+        assert self._clearance(loco_envelope, 1.0, speed=swing, body_speed=0.0, yaw_rate=0.0, foot_rel_x=0.4) < standing
+
+    def _standing(self, loco) -> float:
+        """The maximum: all feet still on the ground."""
+        return self._clearance(loco, 0.0, speed=0.0, in_air=False)
+
+    def test_standing_still_earns_the_maximum(self, loco_envelope):
+        standing = self._standing(loco_envelope)
+        assert standing > 0.0
+        assert self._clearance(loco_envelope, 0.0, speed=0.0, in_air=False, moving=False) == pytest.approx(standing)
+
+    def test_a_swing_within_the_envelope_earns_the_maximum(self, loco_envelope):
+        standing = self._standing(loco_envelope)
+        v_ref = self._v_ref(loco_envelope)
+        assert self._clearance(loco_envelope, 1.0, speed=v_ref) == pytest.approx(standing)
+        assert self._clearance(loco_envelope, 1.5, speed=v_ref) == pytest.approx(standing)
+        assert self._clearance(loco_envelope, 0.0, speed=0.0) == pytest.approx(standing)
+
+    def test_the_same_speed_costs_more_the_lower_the_foot(self, loco_envelope):
+        v_ref = self._v_ref(loco_envelope)
+        assert (self._clearance(loco_envelope, 0.1, speed=v_ref) < self._clearance(loco_envelope, 0.5, speed=v_ref)
+                < self._standing(loco_envelope))
+
+    def test_speed_above_the_envelope_costs_even_at_the_clearance(self, loco_envelope):
+        assert self._clearance(loco_envelope, 1.0, speed=self._v_ref(loco_envelope) + 1.0) < self._standing(loco_envelope)
+
+    def test_a_sliding_foot_on_the_ground_is_penalized_whatever_its_last_liftoff(self, loco_envelope):
+        # the foot is on the ground, but its last liftoff was lower: it still counts as at height zero
+        assert (self._clearance(loco_envelope, 1.0, speed=0.3, in_air=False, liftoff_z=self.LIFTOFF_Z - 0.2)
+                < self._standing(loco_envelope))
 
 
 class TestFailure:

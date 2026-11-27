@@ -110,14 +110,40 @@ class LocomotionVecEnvInitArgs():
     max_height_speed_goal : float = 1.0
     """ Maximum goal speed for the speed-based height reward."""
     reward_feet_clearance_weight : float = 0.0
-    """Weight of the feet clearance reward, a dense variant of the step height one, after Isaac Lab's
-    foot_clearance_reward: while the robot is asked to move, each foot in the air earns
-    tanh(feet_clearance_tanh_mult*horizontal speed)*exp(-(height above its liftoff - desired_foot_clearance)^2/std),
-    averaged over the feet. Feet on the ground or still earn nothing."""
+    """Weight of the feet clearance reward, a dense variant of the step height one, in the form chosen by
+    feet_clearance_mode."""
     feet_clearance_std : float = 0.05
-    """Width of the feet clearance kernel, on the squared height error (m^2)."""
+    """Width of the "swing" feet clearance kernel, on the sum of the speed-weighted squared height errors (m^2)."""
     feet_clearance_tanh_mult : float = 2.0
-    """Multiplier of the horizontal foot speed (m/s) in the tanh that scales each foot's clearance reward."""
+    """Multiplier of the horizontal foot speed (m/s) in the tanh that weights each foot's height error, for the "swing" mode."""
+    feet_clearance_mode : str = "swing"
+    """Form of the feet clearance reward.
+    "swing" is Isaac Lab's foot_clearance_reward, exp(-sum over the feet of
+    (height - desired_foot_clearance)^2*tanh(feet_clearance_tanh_mult*horizontal speed)/feet_clearance_std),
+    with the height measured from where the foot lifted off instead of the world z, zero for feet on the ground,
+    and clamped at zero below the liftoff, so stepping down costs no more than a low swing on flat ground.
+    Still feet cost nothing, so standing still earns 1, as does a swing moving horizontally only at
+    the desired clearance; moving feet below or above it, sliding ones included, earn less. Always active.
+    "envelope" is a variant of Isaac Lab's foot_clearance_reward: each foot may move horizontally at most at
+    v_allow = v_ref*clip(height/desired_foot_clearance,0,1)^feet_clearance_envelope_exponent, with
+    v_ref = feet_clearance_envelope_speed_mult*body point speed + feet_clearance_envelope_speed_offset, and earns
+    exp(-relu(horizontal speed - v_allow)^2/feet_clearance_envelope_std), averaged over the feet. The body point
+    speed is the horizontal speed the point of the body where the foot is would have if rigidly attached to it,
+    |v_body + w_body x foot position|, from the actual body motion, so it covers turning, and a foot swinging at
+    about twice it, as in a trot, stays within the envelope at the desired clearance. The height is
+    measured from where the foot lifted off, and is zero for feet on the ground, so sliding feet are penalized.
+    Standing still and any swing that stays within the envelope both earn 1, so lifting a foot is never
+    rewarded for its own sake, and rounded swings, leaving and reaching the ground vertically, cost nothing.
+    feet_clearance_std and feet_clearance_tanh_mult are not used."""
+    feet_clearance_envelope_exponent : float = 1.0
+    """Exponent of the normalized height in the allowed horizontal speed of the "envelope" feet clearance reward.
+    Smaller values open the envelope sooner, allowing flatter swings."""
+    feet_clearance_envelope_speed_mult : float = 2.0
+    """Multiplier of the body point speed in the speed allowed at the desired clearance, for the "envelope" mode."""
+    feet_clearance_envelope_speed_offset : float = 0.1
+    """Speed (m/s) allowed at the desired clearance on top of the body-proportional part, for the "envelope" mode."""
+    feet_clearance_envelope_std : float = 0.25
+    """Width of the "envelope" feet clearance kernel, on the squared excess horizontal speed ((m/s)^2)."""
     feet_air_time_avg_alpha = 0.8
     """ Exponential smoothing factor (for 1 second) used to compute the average step duration of each foot for the feet_air_time_uniformity reward."""
     split_rewards : bool = False
@@ -1579,17 +1605,39 @@ class LocomotionVecEnv(RobotVecEnv):
         reward_feet_step_height = th.mean(feet_rews, dim=1)
 
         # ---------------- FEET CLEARANCE REWARD ----------------
-        # Dense variant of the step height reward, after Isaac Lab's foot_clearance_reward, but paid per
-        # swinging foot: each foot in the air earns a kernel of its error from the desired clearance, scaled
-        # by how fast it moves horizontally. Unlike Isaac's exp(-sum of the weighted errors), which is at its
-        # maximum when no foot moves, here standing still earns nothing, and lifting a foot earns something
-        # at once. The height is measured from where the foot lifted off, so it does not depend on the terrain.
-        # Only while the robot is asked to move, as the step height reward.
+        # Dense variant of the step height reward, in the form chosen by feet_clearance_mode: "swing" is Isaac
+        # Lab's foot_clearance_reward, "envelope" limits each foot's horizontal speed by its height.
+        # The height is measured from where the foot lifted off, so it does not depend on the terrain. Feet on
+        # the ground keep the liftoff height of their last step, so their height is set to zero. Heights below
+        # the liftoff are clamped to zero, so stepping down costs no more than a low swing on flat ground.
         feet_height = feet_state[:,self.FEET_FIELDS.FEET_ABS_POS_Z] - feet_state[:,self.FEET_FIELDS.FEET_LIFTOFF_POS_Z]
-        feet_clearance_error = (feet_height - self._loco_conf.init_args.desired_foot_clearance)**2
-        feet_moving = th.tanh(self._loco_conf.init_args.feet_clearance_tanh_mult*feet_linvels) # horizontal speeds, from the slip reward
-        feet_clearance_rews = th.logical_not(feet_touching_ground)*feet_moving*th.exp(-feet_clearance_error/self._loco_conf.init_args.feet_clearance_std)
-        reward_feet_clearance = th.mean(feet_clearance_rews, dim=1)*should_be_moving.view((self.num_envs,))
+        clearance_height = th.where(feet_touching_ground, 0.0, feet_height).clamp(min=0.0)
+        clearance_args = self._loco_conf.init_args
+        if clearance_args.feet_clearance_mode == "swing":
+            feet_clearance_error = (clearance_height - clearance_args.desired_foot_clearance)**2
+            feet_moving = th.tanh(clearance_args.feet_clearance_tanh_mult*feet_linvels) # horizontal speeds, from the slip reward
+            reward_feet_clearance = th.exp(-th.sum(feet_clearance_error*feet_moving, dim=1)/clearance_args.feet_clearance_std)
+        elif clearance_args.feet_clearance_mode == "envelope":
+            normalized_height = th.clamp(clearance_height/clearance_args.desired_foot_clearance, 0.0, 1.0)
+            # velocity of the body point where each foot is, in the gait frame, as the body velocities and feet positions
+            ef = self.EXTRINSIC_FIELDS
+            body_linvel = curr_state_extr_vec[:,[ef.BODY_REL_LINVEL_X, ef.BODY_REL_LINVEL_Y, ef.BODY_REL_LINVEL_Z]].unsqueeze(1) # (nenvs,1,3)
+            body_angvel = curr_state_extr_vec[:,[ef.BODY_REL_ANGVEL_X, ef.BODY_REL_ANGVEL_Y, ef.BODY_REL_ANGVEL_Z]].unsqueeze(1) # (nenvs,1,3)
+            gravity_dir = curr_state_extr_vec[:,[ef.BODY_REL_GRAVITY_X, ef.BODY_REL_GRAVITY_Y, ef.BODY_REL_GRAVITY_Z]].unsqueeze(1) # (nenvs,1,3)
+            feet_rel_pos = feet_state[:,[self.FEET_FIELDS.FEET_REL_POS_X,
+                                         self.FEET_FIELDS.FEET_REL_POS_Y,
+                                         self.FEET_FIELDS.FEET_REL_POS_Z]].transpose(1,2) # (nenvs,3,nfeet) -> (nenvs,nfeet,3)
+            body_point_vel = body_linvel + th.linalg.cross(body_angvel.expand_as(feet_rel_pos), feet_rel_pos, dim=2)
+            # horizontal part, removing the component along gravity, as the feet speeds are world-horizontal
+            body_point_vel = body_point_vel - (body_point_vel*gravity_dir).sum(dim=2, keepdim=True)*gravity_dir
+            body_point_speed = th.linalg.norm(body_point_vel, dim=2) # (nenvs,nfeet)
+            v_ref = clearance_args.feet_clearance_envelope_speed_mult*body_point_speed + clearance_args.feet_clearance_envelope_speed_offset
+            v_allow = v_ref*normalized_height**clearance_args.feet_clearance_envelope_exponent
+            excess_speed = th.relu(feet_linvels - v_allow)
+            feet_clearance_rews = th.exp(-excess_speed**2/clearance_args.feet_clearance_envelope_std)
+            reward_feet_clearance = th.mean(feet_clearance_rews, dim=1)
+        else:
+            raise RuntimeError(f"Unknown feet_clearance_mode '{clearance_args.feet_clearance_mode}', expected 'swing' or 'envelope'")
 
 
         # ---------------- CONTACT REWARD ----------------

@@ -99,6 +99,20 @@ class GrapVecEnvInitArgs():
     a camera-based estimate of it would have: each episode draws an offset per axis with the given mean and
     standard deviation, each step adds gaussian noise around it with the last standard deviation. Only the
     base group is affected, the privileged one keeps the true position."""
+    object_position_needs_view : bool = False
+    """Observe the object position only while the head camera sees the object, as a detector working on its images
+    would give it: when the object is hidden or out of view, the observation keeps the body-relative position it was
+    last seen at, as the robot would hold it without relying on odometry, and before the first sighting of the episode
+    the middle of the manipulation area. Only the base
+    group is affected, the privileged one keeps the true position. What the camera sees is judged on its exact depth
+    render (see object_view_min_pixels), which is rendered for this even without observe_camera. Needs
+    observe_object_position and a simulation adapter with get_camera_view_poses and depth rendering (MjxAdapter)."""
+    object_view_min_pixels : int = 2
+    """Pixels of the head camera render (at obs_camera_render_resolution) that must show the object for it to count as
+    seen. A pixel shows the object when its ray hits the object's box and nothing in the render is nearer there by
+    more than object_view_depth_tolerance_m."""
+    object_view_depth_tolerance_m : float = 0.01
+    """How much nearer than the object the render can be at one of its pixels before the pixel counts as hidden."""
     observe_camera : bool = False
     use_gray_cam : bool = False
     """Observe a grayscale camera image. Grayscale is used anyway when use_depth_cam is not set;
@@ -332,6 +346,8 @@ class GraspAdapterData:
     privileged_unaltered_depth is set."""
     obs_unaltered_gray_image : th.Tensor | None
     """The grayscale image without visual randomizations. Only produced when privileged_unaltered_camera is set."""
+    object_view_pixels : th.Tensor | None
+    """Pixels of the head camera render that show the object, shape (vec,). Only produced with object_position_needs_view."""
 
 def _camera_hfov_deg(camera_model : str | None) -> float:
     """Horizontal field of view of the observation camera: the real camera's, or a generic 70 deg."""
@@ -481,7 +497,8 @@ class GraspVecEnv(RobotVecEnv):
                                     "INITIAL_OBJ_ROT_Y",
                                     "GRIPPER_POS",
                                     "GRIPPER_ROT_X",
-                                    "GRIPPER_ROT_Y"
+                                    "GRIPPER_ROT_Y",
+                                    "VIEWED_OBJECT_POS" # the object position as last seen by the head camera, see object_position_needs_view
                                     ], start=0)
     GRASPING_VELOCITIES = IntEnum(  "GRASPING_VELOCITIES", [
                                     "OBJECT_LINVEL",
@@ -690,6 +707,23 @@ class GraspVecEnv(RobotVecEnv):
                                                         object_rest_half_height = self._thzeros((num_envs,)),
                                                         blind = self._thzeros((num_envs,)),
                                                         depth_degraded = self._thzeros((num_envs,)))
+        if grasp_init_args.object_position_needs_view:
+            if not grasp_init_args.observe_object_position or grasp_init_args.observe_object_pose:
+                raise ValueError(f"object_position_needs_view needs observe_object_position, and not observe_object_pose: what "
+                                 f"the camera sees gives no orientation. Got observe_object_position="
+                                 f"{grasp_init_args.observe_object_position}, observe_object_pose={grasp_init_args.observe_object_pose}")
+            if not grasp_init_args.object_pose_from_adapter or not isinstance(adapter, BaseVecSimulationAdapter):
+                raise ValueError(f"object_position_needs_view needs a simulation adapter that reports the object pose, got a "
+                                 f"{type(adapter).__name__} with object_pose_from_adapter={grasp_init_args.object_pose_from_adapter}")
+            render_h, render_w = obs_cam_render_resolution_hw
+            # Square pixels, as the simulated camera has
+            self._object_view_fx = (render_w/2)/math.tan(math.radians(_camera_hfov_deg(grasp_init_args.obs_camera_model))/2)
+            # Pixels around the projection of the object's centre that are checked: enough for the cube scaled up to
+            # 1.5 times and 10cm from the camera, so that all of it is checked in any pose it can reach.
+            radius_px = min(math.ceil(self._object_view_fx*1.5*self._cube_base_size*math.sqrt(3)/2/0.1), max(render_h, render_w))
+            self._object_view_window_offsets = th.arange(-radius_px, radius_px+1, device=th_device)
+            self._last_seen_object_pos = self._thtens(self._obj_pose_placeholder[:3]).repeat(num_envs, 1)
+            self._object_in_view = self._thzeros((num_envs,))
         if robot_init_args.enable_link_collisions is None:
             robot_init_args.enable_link_collisions = []
         cube_colliding_links = ([self._grasping_conf.table_link] if grasp_init_args.spawn_table
@@ -804,6 +838,7 @@ class GraspVecEnv(RobotVecEnv):
         self._stats["ep_obj2goal_dist"] = self._thzeros((self._configuration.vec_size,))
         self._stats["ep_obj_travel"] = self._thzeros((self._configuration.vec_size,))
         self._stats["ep_avg_obj_z"] = self._thzeros((self._configuration.vec_size,))
+        self._stats["ep_obj_in_view"] = self._thzeros((self._configuration.vec_size,))
 
     @override
     def _build(self):
@@ -851,7 +886,8 @@ class GraspVecEnv(RobotVecEnv):
                                                                                               self._grasping_conf.grasping_init_args.manipulator_tip_links+
                                                                                               self._grasping_conf.grasping_init_args.feet_bottom_links)
         monitored_cameras = []
-        if self._grasping_conf.grasping_init_args.observe_camera or self._grasping_conf.use_head_cam_as_ui_camera:
+        if (self._grasping_conf.grasping_init_args.observe_camera or self._grasping_conf.use_head_cam_as_ui_camera
+                or self._grasping_conf.grasping_init_args.object_position_needs_view):
             monitored_cameras.append(self._head_camera_name)
         if not self._grasping_conf.use_head_cam_as_ui_camera:
             monitored_cameras.append(self._grasp_ui_camera_name)
@@ -869,7 +905,7 @@ class GraspVecEnv(RobotVecEnv):
                                             latency_offset = self._grasping_conf.grasping_init_args.obs_camera_latency_mean_sec,
                                             seed = self._configuration.init_args.seed)
 
-        if (self._grasping_conf.grasping_init_args.observe_camera
+        if ((self._grasping_conf.grasping_init_args.observe_camera or self._grasping_conf.grasping_init_args.object_position_needs_view)
                 and hasattr(self._adapter, "set_link_camera_visibility")):
             detected_links = list(self._adapter.get_detected_links())
             detected_models = {l[0] for l in detected_links}
@@ -968,7 +1004,8 @@ class GraspVecEnv(RobotVecEnv):
                                         self.GRASPING_OBS.OBJECT_ROT_X,
                                         self.GRASPING_OBS.OBJECT_ROT_Y]
         elif self._grasping_conf.grasping_init_args.observe_object_position:
-            base_observable_fields += [ self.GRASPING_OBS.OBJECT_POS]
+            base_observable_fields += [ self.GRASPING_OBS.VIEWED_OBJECT_POS if self._grasping_conf.grasping_init_args.object_position_needs_view
+                                        else self.GRASPING_OBS.OBJECT_POS]
         if self._grasping_conf.grasping_init_args.observe_initial_object_pose:
             base_observable_fields += [ self.GRASPING_OBS.INITIAL_OBJ_POS,
                                         self.GRASPING_OBS.INITIAL_OBJ_ROT_X,
@@ -988,14 +1025,18 @@ class GraspVecEnv(RobotVecEnv):
                                                             observable_subfields=None),
                                                         "privileged": ThBoxStateHelper.SimpleObsDef(
                                                             obs_history_length=1,
-                                                            observable_fields=[f for f in self.GRASPING_OBS],
+                                                            # The true object position, not the one last seen
+                                                            observable_fields=[f for f in self.GRASPING_OBS
+                                                                               if f != self.GRASPING_OBS.VIEWED_OBJECT_POS],
                                                             observable_subfields=None),
                                                             })
         object_pos_noise = self._grasping_conf.grasping_init_args.noise_object_pos_ep_mustd_step_std
         grasping_obs_base_noise = None
-        if self.GRASPING_OBS.OBJECT_POS in base_observable_fields and any(v != 0 for v in object_pos_noise):
+        observed_pos_field = (self.GRASPING_OBS.VIEWED_OBJECT_POS if self.GRASPING_OBS.VIEWED_OBJECT_POS in base_observable_fields
+                              else self.GRASPING_OBS.OBJECT_POS)
+        if observed_pos_field in base_observable_fields and any(v != 0 for v in object_pos_noise):
             grasping_obs_fields = [f for f in self.GRASPING_OBS]
-            object_pos_idx = grasping_obs_fields.index(self.GRASPING_OBS.OBJECT_POS)
+            object_pos_idx = grasping_obs_fields.index(observed_pos_field)
             # The generator's noise is normalized by dividing it by the field's range, while the observation is
             # normalized to the normalization range: scaling by that range's width makes the noise in meters.
             norm_min, norm_max = grasping_obs_state_helper._normalization_range
@@ -1443,6 +1484,56 @@ class GraspVecEnv(RobotVecEnv):
             return th.where(measured, th.round(normalized*254) + 1, 0.0).to(th.uint8)
         return th.where(measured, normalized, 0.0)
 
+    def _object_view_pixels(self, depth_m : th.Tensor) -> th.Tensor:
+        """Number of pixels of the head camera's exact depth render, of shape (vec, H, W) in meters, that show the
+        target object, as a (vec,) float tensor.
+
+        The object is the box of the scaled cube. A pixel shows it when the ray through the pixel's centre hits the
+        box and the render there is not nearer than the box by more than object_view_depth_tolerance_m: whatever is
+        in front of the object hides it, the object's own faces do not. Only a window around the projection of the
+        object's centre is checked (see _object_view_window_offsets). The poses are those of the rendered frame."""
+        vec_size, H, W = depth_m.shape
+        cam_pose, obj_pose = self._adapter.get_camera_view_poses(self._head_camera_name,
+                                                                 [self._grasping_conf.grasping_init_args.target_object_link],
+                                                                 apply_camera_timing=True)
+        obj_pose = obj_pose[:, 0]
+        fx = self._object_view_fx
+        cx, cy = (W-1)/2, (H-1)/2
+        basis = th.eye(3, device=depth_m.device).unsqueeze(0).expand(vec_size, 3, 3)
+        def rotation_matrix(quat_xyzw : th.Tensor) -> th.Tensor:
+            return th.stack([th_quat_rotate(basis[:, i], quat_xyzw) for i in range(3)], dim=-1)
+        obj_rot = rotation_matrix(obj_pose[:, 3:7])
+        cam_rot = rotation_matrix(cam_pose[:, 3:7]) # optical frame: x right, y down, z forward
+        cam2obj = obj_rot.transpose(1, 2) @ cam_rot
+        cam_in_obj = (obj_rot.transpose(1, 2) @ (cam_pose[:, :3] - obj_pose[:, :3]).unsqueeze(-1)).squeeze(-1)
+        obj_in_cam = (cam_rot.transpose(1, 2) @ (obj_pose[:, :3] - cam_pose[:, :3]).unsqueeze(-1)).squeeze(-1)
+        in_front = obj_in_cam[:, 2] > 1e-3
+        z = obj_in_cam[:, 2].clamp(min=1e-3)
+        u0 = th.round(fx*obj_in_cam[:, 0]/z + cx).to(th.long)
+        v0 = th.round(fx*obj_in_cam[:, 1]/z + cy).to(th.long)
+        offs = self._object_view_window_offsets
+        win = len(offs)
+        uu = (u0.unsqueeze(1) + offs).unsqueeze(1).expand(vec_size, win, win) # columns
+        vv = (v0.unsqueeze(1) + offs).unsqueeze(2).expand(vec_size, win, win) # rows
+        in_image = (uu >= 0) & (uu < W) & (vv >= 0) & (vv < H) & in_front.view(vec_size, 1, 1)
+        # Rays with a unit z, so that the ray parameter is the depth along the optical axis, as the render's is
+        rays = th.stack([(uu - cx)/fx, (vv - cy)/fx, th.ones((vec_size, win, win), device=depth_m.device)], dim=-1).to(depth_m.dtype)
+        rays_obj = th.einsum("vij,vabj->vabi", cam2obj, rays)
+        # Slab test against the box. A component near zero only needs to keep the ray inside or outside its slab,
+        # which a tiny positive value does whatever the sign.
+        half = (self._cube_base_size/2*self._object_scales_xyz()).view(vec_size, 1, 1, 3)
+        origin = cam_in_obj.view(vec_size, 1, 1, 3)
+        rays_obj = th.where(rays_obj.abs() < 1e-9, th.full_like(rays_obj, 1e-9), rays_obj)
+        t1 = (-half - origin)/rays_obj
+        t2 = ( half - origin)/rays_obj
+        t_near = th.minimum(t1, t2).amax(dim=-1)
+        t_far = th.maximum(t1, t2).amin(dim=-1)
+        hits = (t_far >= t_near) & (t_near > 0)
+        rendered = depth_m[th.arange(vec_size, device=depth_m.device).view(vec_size, 1, 1), vv.clamp(0, H-1), uu.clamp(0, W-1)]
+        tolerance = self._grasping_conf.grasping_init_args.object_view_depth_tolerance_m
+        visible = in_image & hits & (rendered >= t_near - tolerance)
+        return visible.sum(dim=(1, 2)).to(self._obs_dtype)
+
     def _get_adapter_data_raw(self):
         super_adapter_data =  super()._get_adapter_data_raw()
         num_gripper_links = len(self._grasping_conf.grasping_init_args.manipulator_tip_links)
@@ -1507,7 +1598,7 @@ class GraspVecEnv(RobotVecEnv):
             # produces the color and the depth buffer together.
             renderings = self._adapter.get_camera_images([self._observation_camera],
                                                          rgb = gray_enabled,
-                                                         depth = depth_enabled)
+                                                         depth = depth_enabled or self._grasping_conf.grasping_init_args.object_position_needs_view)
             want_unaltered_gray = self._grasping_conf.grasping_init_args.privileged_unaltered_camera
             want_unaltered_depth = self._grasping_conf.privileged_unaltered_depth
             unaltered_renderings = renderings
@@ -1556,8 +1647,20 @@ class GraspVecEnv(RobotVecEnv):
             obs_unaltered_depth_image = None
             obs_unaltered_gray_image = None
 
+        object_view_pixels = None
+        if self._grasping_conf.grasping_init_args.object_position_needs_view:
+            # The exact depth, without the degradations of the observed one: the frame the observation shows when
+            # the camera is observed, a render of the head camera otherwise
+            if self._grasping_conf.grasping_init_args.observe_camera:
+                view_depth = renderings.depth[0]
+            else:
+                view_depth = self._adapter.get_camera_images([self._head_camera_name], rgb=False, depth=True).depth[0]
+            object_view_pixels = self._object_view_pixels(self._rendering_to_metric_depth(view_depth))
+
         if self._grasping_conf.grasping_init_args.blind_episodes_ratio > 0:
             sighted = (1-self._grasping_episode_config.blind).view(self.num_envs,1,1)
+            if object_view_pixels is not None:
+                object_view_pixels = object_view_pixels*sighted.view(self.num_envs)
             if obs_gray_image is not None:
                 obs_gray_image = obs_gray_image*sighted
             if obs_depth_image is not None:
@@ -1580,7 +1683,8 @@ class GraspVecEnv(RobotVecEnv):
                                 obs_gray_image = obs_gray_image,
                                 obs_depth_image = obs_depth_image,
                                 obs_unaltered_depth_image = obs_unaltered_depth_image,
-                                obs_unaltered_gray_image = obs_unaltered_gray_image)
+                                obs_unaltered_gray_image = obs_unaltered_gray_image,
+                                object_view_pixels = object_view_pixels)
 
     @override
     def _get_new_instantaneous_state(self, adapter_data):
@@ -1673,6 +1777,17 @@ class GraspVecEnv(RobotVecEnv):
         def _rot_axes(quat_xyzw):
             quat_xyzw = quat_xyzw.expand(self.num_envs, 4)
             return th_quat_rotate(x_axis, quat_xyzw), th_quat_rotate(y_axis, quat_xyzw)
+        if self._grasping_conf.grasping_init_args.object_position_needs_view:
+            # Held relative to the body while the object is not seen, as the robot holds its last detection
+            # without odometry: the held value does not follow the body's motion
+            self._object_in_view = (adapter_data.object_view_pixels >=
+                                    self._grasping_conf.grasping_init_args.object_view_min_pixels).to(self._obs_dtype)
+            self._last_seen_object_pos = th.where(self._object_in_view.unsqueeze(1) > 0,
+                                                  object_pose[:, :3].expand(self.num_envs, 3),
+                                                  self._last_seen_object_pos)
+            viewed_object_pos = self._last_seen_object_pos
+        else:
+            viewed_object_pos = object_pose[:, :3]
         object_rot_x, object_rot_y = _rot_axes(object_pose[:, 3:7])
         initial_obj_pose = self._grasping_episode_config.initial_object_pose.expand(self.num_envs,7)
         initial_obj_rot_x, initial_obj_rot_y = _rot_axes(initial_obj_pose[:, 3:7])
@@ -1686,7 +1801,8 @@ class GraspVecEnv(RobotVecEnv):
                                                    self.GRASPING_OBS.INITIAL_OBJ_ROT_Y : initial_obj_rot_y,
                                                    self.GRASPING_OBS.GRIPPER_POS       : gripper_pose[:, :3].expand(self.num_envs,3),
                                                    self.GRASPING_OBS.GRIPPER_ROT_X     : gripper_rot_x,
-                                                   self.GRASPING_OBS.GRIPPER_ROT_Y     : gripper_rot_y}
+                                                   self.GRASPING_OBS.GRIPPER_ROT_Y     : gripper_rot_y,
+                                                   self.GRASPING_OBS.VIEWED_OBJECT_POS : viewed_object_pos.expand(self.num_envs,3)}
         if body_state_13 is None:
             gripper_points_body = gripper_points # already body-relative, as the gripper pose
         else:
@@ -2028,6 +2144,11 @@ class GraspVecEnv(RobotVecEnv):
         self._stats["ep_avg_obj_z"] = (self._stats["ep_avg_obj_z"]*(step_counts-1) + obj_z)/step_counts # Elements with step_count == 0 will be inf
         masked_assign(self._stats["ep_avg_obj_z"], starting_eps, obj_z)
 
+        if self._grasping_conf.grasping_init_args.object_position_needs_view:
+            # Fraction of the episode so far in which the head camera saw the object
+            self._stats["ep_obj_in_view"] = (self._stats["ep_obj_in_view"]*(step_counts-1) + self._object_in_view)/step_counts
+            masked_assign(self._stats["ep_obj_in_view"], starting_eps, self._object_in_view)
+
         # self._stats["obj2hand_dist"] = self._thzeros((self._configuration.vec_size, self._buff_sizes))
         # self._stats["obj2goal_dist"] = self._thzeros((self._configuration.vec_size, self._buff_sizes))
         # self._stats["ep_obj2hand_dist"] = self._thzeros((self._configuration.vec_size,))
@@ -2070,6 +2191,8 @@ class GraspVecEnv(RobotVecEnv):
         i["obj2hand_dist"] = obj2hand_dist
         i["obj2goal_dist"] = obj2goal_dist
         i["ep_avg_obj_z"] = self._stats["ep_avg_obj_z"] # reported also with minimal_infos, which leaves the stats out
+        if self._grasping_conf.grasping_init_args.object_position_needs_view:
+            i["ep_obj_in_view"] = self._stats["ep_obj_in_view"]
 
         sub_rews = {}
         self.compute_rewards(state, sub_rews)
@@ -2129,6 +2252,11 @@ class GraspVecEnv(RobotVecEnv):
         if blind_episodes_ratio > 0:
             blind = (self._thrand((self.num_envs,)) < blind_episodes_ratio).to(self._grasping_episode_config.blind.dtype)
             masked_assign(self._grasping_episode_config.blind, vec_mask, blind)
+        if self._grasping_conf.grasping_init_args.object_position_needs_view:
+            # Until the object is first seen, the middle of the manipulation area, as with an adapter that cannot report it
+            self._last_seen_object_pos = th.where(vec_mask.unsqueeze(1),
+                                                  self._thtens(self._obj_pose_placeholder[:3]).expand(self.num_envs, 3),
+                                                  self._last_seen_object_pos)
         stereo_degradation_ratio = self._grasping_conf.grasping_init_args.stereo_degradation_ratio
         if stereo_degradation_ratio > 0:
             depth_degraded = (self._thrand((self.num_envs,)) < stereo_degradation_ratio).to(self._grasping_episode_config.depth_degraded.dtype)

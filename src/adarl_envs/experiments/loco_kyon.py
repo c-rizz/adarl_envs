@@ -18,7 +18,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     if algo == "ppo":
         train_envs = 8192
     elif algo == "sac":
-        train_envs = 1024
+        train_envs = 2048
     elif algo == "sac_small" or algo == "ppo_small":
         train_envs = 8
     else:
@@ -387,7 +387,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                     policy_lr=0.0005,
                                                     policy_arch=[512,256,256],
                                                     gamma=gammas,
-                                                    target_tau = 0.001,
+                                                    target_tau = 0.005,
                                                     batch_size=16384,
                                                     # The heightmap adds 150 floats to each observation
                                                     buffer_size=(3*1024)*1_000 if args["heightmap"] else (5*1024)*1_000, # 10_240_000 Should fit in 16Gb of VRAM
@@ -399,11 +399,11 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                     log_freq_vstep=max_steps_per_episode,
                                                     reference_init_args =   {   "env_builder_args" : env_builder_args,
                                                                                 "eval_configuration" : eval_configurations},
-                                                    target_entropy_factor = None,
+                                                    target_entropy_factor = -0.5,
                                                     actor_log_std_init = -2.0,
                                                     actor_observation_filter=["base.vec"],#,"base.last_action_raw"],
                                                     critic_observation_filter=["base.vec","privileged.vec","base.reward_weights"]+heightmap_obs,
-                                                    target_entropy_factor_annealing=annealer.anneal,
+                                                    target_entropy_factor_annealing=None,
                                                     action_reference_obs_key=None, #"base.last_action_raw",
                                                     actor_weight_decay=1e-5,
                                                     critic_weight_decay=0.0,

@@ -2026,11 +2026,15 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
         use_mjx_command_sequence = isinstance_noimport(self._adapter, "MjxJointImpedanceAdapter")
                 
         if use_mjx_command_sequence:
-            from adarl.adapters.MjxJointImpedanceAdapter import MjxJointImpedanceAdapter, SetCurrentJointImpedanceCommand
+            from adarl.adapters.MjxJointImpedanceAdapter import MjxJointImpedanceAdapter, SetCurrentJointImpedanceCommand, SetReferenceFilterCommand
             from adarl.adapters.MjxAdapter import SetJointsStateDirectCommand, SetLinksStateDirectCommand, AlterModelCommand
             mjx_adapter : MjxAdapter = self._adapter # type: ignore
             do_main_link_homing = self._configuration.homing_body_pose_xyz_xyzw is not None and self._configuration.robot_is_floating
             command_sequence = [
+                SetReferenceFilterCommand(
+                    reference_filter_cutoff_frequency=self._current_episode_config.joint_reference_filter_freqs,
+                    vec_mask=vec_mask,
+                ),
                 SetLinksStateDirectCommand(
                         link_names=[self._configuration.main_body_link],
                         link_states_pose_vel=th.cat([
@@ -2096,8 +2100,8 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
                                             (self._randomized_scale_links_ids, self._link_scales_xyz()) if len(self._randomized_scale_links_ids) > 0 else None,
                                         vec_mask = reinit_vecs)
                 record_time(f"RobotVecEnv._simulation_initialization: setted model randomization")
-        self._adapter.set_reference_filter(self._current_episode_config.joint_reference_filter_freqs)
-        record_time(f"RobotVecEnv._simulation_initialization: setted reference filter randomization")
+            self._adapter.set_reference_filter(self._current_episode_config.joint_reference_filter_freqs, vec_mask=vec_mask)
+            record_time(f"RobotVecEnv._simulation_initialization: setted reference filter randomization")
         masked_assign(self._last_sent_v_j_pvesd, reinit_vecs, self._precomputed_sim_init.initial_cmd_vec_j_pvesd)
         record_time(f"RobotVecEnv._simulation_initialization: setted last sent j_pvesd")
         record_region_end("RobotVecEnv._simulation_initialization")

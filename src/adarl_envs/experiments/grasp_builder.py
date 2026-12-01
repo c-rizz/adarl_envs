@@ -110,11 +110,20 @@ def runner_builder(seed,
     elif mode == "xbot-zmq":
         from adarl.adapters.VecZmqXbotAdapter import VecZmqXbotAdapter
         from adarl.adapters.ZmqXbotAdapter import ZmqXbotAdapter
+        from adarl.adapters.ZmqXbotMujocoAdapter import ZmqXbotMujocoAdapter
         if num_envs != 1:
             raise RuntimeError(f"The 'xbot-zmq' adapter talks to one real robot, but got num_envs={num_envs}")
         ground_link = ("ground_plane","ground_link") # Should not be used
         env_builder_args.pop("enable_rendering", None) # there is nothing to render on the real robot
-        adapter = VecZmqXbotAdapter(adapter = ZmqXbotAdapter(model_name = env_builder_args["robot_name"],
+        # With mjctl_url the robot is simulated by xbot2_mujoco, whose remote control places the robot's base and
+        # the object at the start of each episode
+        mjctl_url = env_builder_args.get("mjctl_url")
+        sim_scene_args = {} if mjctl_url is None else {
+            "mjctl_url" : mjctl_url,
+            "mjctl_body_names" : env_builder_args.get("mjctl_body_names"),
+            "sim_world_origin_xyz" : env_builder_args.get("xbot_sim_world_origin_xyz", (0.0, 0.0, 0.0))}
+        XbotAdapterCls = ZmqXbotAdapter if mjctl_url is None else ZmqXbotMujocoAdapter
+        adapter = VecZmqXbotAdapter(adapter = XbotAdapterCls(model_name = env_builder_args["robot_name"],
                                                              stepLength_sec = stepLength_sec,
                                                              is_floating_base = env_builder_args.get("xbotzmq_is_floating_base", True),
                                                              reference_frame = "world",
@@ -127,7 +136,7 @@ def runner_builder(seed,
                                                              enable_filters = True,
                                                              position_commands_stiffness = 400.0,
                                                              position_commands_damping = 10.0,
-                                                             is_simulated = False,
+                                                             is_simulated = mjctl_url is not None,
                                                              walltime_factor = 1.0,
                                                              remote_ip = env_builder_args.get("xbotzmq_remote_ip", "127.0.0.1"),
                                                              comm_protocol = env_builder_args.get("zmq_protocol", "tcp"),
@@ -140,7 +149,8 @@ def runner_builder(seed,
                                                              tcp_state_port = env_builder_args.get("xbotzmq_tcp_state_port", 5559),
                                                              # Camera images come from a camzmq publisher (the ZED
                                                              # or a ROS 2 bridge), which must publish at the env's
-                                                             # render resolution: the crop and resize happen here.
+                                                             # render resolution or a larger one with its aspect
+                                                             # ratio: the env downscales, crops and resizes.
                                                              camzmq_url = env_builder_args.get("camzmq_url"),
                                                              camzmq_camera_names = env_builder_args.get("camzmq_camera_names"),
                                                              max_frame_age_sec = env_builder_args.get("camzmq_max_frame_age_sec", 0.25),
@@ -149,7 +159,8 @@ def runner_builder(seed,
                                                              simpleposes_url = env_builder_args.get("simpleposes_url"),
                                                              simpleposes_link_names = env_builder_args.get("simpleposes_link_names"),
                                                              max_pose_age_sec = env_builder_args.get("simpleposes_max_pose_age_sec", 0.25),
-                                                             max_state_age_sec = env_builder_args.get("xbotzmq_max_state_age_sec", 0.25)),
+                                                             max_state_age_sec = env_builder_args.get("xbotzmq_max_state_age_sec", 0.25),
+                                                             **sim_scene_args),
                                     vec_size = 1,
                                     th_device = th_device)
     elif mode == "mujoco":
@@ -310,6 +321,9 @@ def runner_builder(seed,
                                                 reward_feet_ground_contact_weight = env_builder_args.pop("reward_feet_ground_contact_weight", 0.0),
                                                 knee_contact_links = env_builder_args.pop("knee_contact_links", []),
                                                 reward_knee_ground_contact_weight = env_builder_args.pop("reward_knee_ground_contact_weight", 0.0),
+                                                self_collision = env_builder_args.pop("self_collision", False),
+                                                self_collision_excluded_pairs = env_builder_args.pop("self_collision_excluded_pairs", []),
+                                                reward_self_collision_weight = env_builder_args.pop("reward_self_collision_weight", 0.0),
                                                 reward_object_lift_weight = env_builder_args.pop("reward_object_lift_weight", 0.0),
                                                 reward_object_lift_height = env_builder_args.pop("reward_object_lift_height", 0.02),
                                                 reward_object_pose_gate = env_builder_args.pop("reward_object_pose_gate", "hand"),
@@ -355,6 +369,7 @@ def runner_builder(seed,
                                                 reward_joint_position_limit_weight = env_builder_args.pop("reward_joint_position_limit_weight"),
                                                 reward_joint_power_weight = env_builder_args.pop("reward_joint_power_weight"),
                                                 reward_joint_torque_weight = env_builder_args.pop("reward_joint_torque_weight"),
+                                                reward_joint_torque_joint_weights = env_builder_args.pop("reward_joint_torque_joint_weights", None),
                                                 reward_object_pose_weight = env_builder_args.pop("reward_object_pose_weight"),
                                                 reward_safety_weight = env_builder_args.pop("reward_safety_weight"),
                                                 reward_height_position_weight = env_builder_args.pop("reward_height_position_weight"),
@@ -373,6 +388,7 @@ def runner_builder(seed,
                                                 object_position_needs_view=env_builder_args.pop("object_position_needs_view", False),
                                                 object_view_min_pixels=env_builder_args.pop("object_view_min_pixels", 2),
                                                 object_view_depth_tolerance_m=env_builder_args.pop("object_view_depth_tolerance_m", 0.01),
+                                                object_position_from_red_cube=env_builder_args.pop("object_position_from_red_cube", False),
                                                 observe_initial_object_pose=env_builder_args.pop("observe_initial_object_pose"),
                                                 allow_object_pose_placeholder=env_builder_args.pop("allow_object_pose_placeholder", False),
                                                 object_pose_from_adapter=env_builder_args.pop("object_pose_from_adapter", True),
@@ -867,7 +883,10 @@ def get_kyon_args(robot_options : dict = {}):
                                 "parallel_dagana" : bool_to_xacro[parallel_gripper],
                                 "parallelogram_dagana" : bool_to_xacro[parallelogram_gripper],
                                 # the cylinders across the tips of the boxy/boxy_slim revolute jaws
-                                "dagana_teeth" : bool_to_xacro[robot_options.get("dagana_teeth", True)]
+                                "dagana_teeth" : bool_to_xacro[robot_options.get("dagana_teeth", True)],
+                                # 100-face collision meshes, and the ZED cameras as boxes (see kyon.urdf.xacro)
+                                "collision_mesh_subfolder" : robot_options.get("collision_mesh_subfolder",
+                                                                               "collision_simplified"),
                                 # "visual_mesh_subfolder":""
                                 },
             "xacro_extra_pkg_paths" : descriptions,
@@ -921,6 +940,12 @@ def get_kyon_args(robot_options : dict = {}):
             "enable_link_collisions" : ([((rname, f"knee_{i}"), [("ground","ground_link")]) for i in range(1,5)]
                                         if spawn_legs else [ ]),
             "knee_contact_links" : [(rname, f"knee_{i}") for i in range(1,5)] if spawn_legs else [],
+            # The whole robot collides with itself. The hip pitch links' collision meshes overlap the pelvis' in
+            # every pose (by 5-6 cm), so those pairs are excluded; no other pair touched at homing or over random
+            # actions.
+            "self_collision" : True,
+            "self_collision_excluded_pairs" : ([((rname, f"hip_pitch_{i}_link"), (rname, "pelvis")) for i in range(1,5)]
+                                               if spawn_legs else []),
             "manipulator_links" : [(rname, f"dagana_{ctrl_arm_id}_{link}")
                                    for link in (("base", "jaw", "claw") if parallelogram_gripper else ("base", "claw"))],
             "gripper_links" : [(rname, f"dagana_{ctrl_arm_id}_{link}")

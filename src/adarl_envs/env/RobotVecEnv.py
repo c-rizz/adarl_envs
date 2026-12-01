@@ -637,6 +637,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
                          th_device = self._th_device,
                          obs_dtype = self._obs_dtype,
                          seed = init_args.seed,
+                         allow_multiple_steps=not isinstance(init_args.adapter, BaseVecSimulationAdapter),
                          max_possible_episode_steps = self._configuration.init_args.maxStepsPerEpisode)
         self._build()
 
@@ -1950,7 +1951,33 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
         else:
             raise NotImplementedError(f"Unsupported real-world initialization for adapter of type '{type(self._adapter)}'")
 
+    def _adapter_sets_scene(self) -> bool:
+        """Whether the real-robot adapter can set the state of the scene's bodies, as it can with the robot simulated
+        behind the real-robot interface (by xbot2_mujoco, see ZmqXbotMujocoAdapter)."""
+        return isinstance_noimport(self._adapter, "VecZmqXbotAdapter") and self._adapter.can_set_links_state()
+
+    def _realworld_scene_initialization(self, vec_mask : th.Tensor):
+        """Sets up the scene of an episode through an adapter that can set it (see _adapter_sets_scene), once the
+        joints are at their initial pose: places the floating base at the episode's initial pose, at rest."""
+        if self._configuration.robot_is_floating and self._configuration.homing_body_pose_xyz_xyzw is not None:
+            reinit_vecs = th.logical_and(self._current_episode_config.vec_init_on_reset, vec_mask)
+            body_pose = self._current_episode_config.vec_body_pose_xyzxyzw
+            body_state = th.cat([body_pose,
+                                 self._thzeros((self._adapter.vec_size(),6), dtype=body_pose.dtype)],
+                                dim=1).view(self._adapter.vec_size(), 1, 13)
+            self._adapter.setLinksStateDirect(link_names=[self._configuration.main_body_link],
+                                              link_states_pose_vel=body_state,
+                                              vec_mask=reinit_vecs)
+
     def _realworld_initialization(self, vec_mask : th.Tensor):
+        if self._adapter_sets_scene():
+            # The robot is simulated: the episode is set up as in simulation, without asking
+            self._adapter.set_reference_filter(self._thtens(20.0).expand(self._adapter.vec_size(),), vec_mask=vec_mask)
+            self._realworld_robot_init_move(vec_mask)
+            self._realworld_scene_initialization(vec_mask)
+            time.sleep(1) # lets the placed bodies settle
+            self._adapter.set_reference_filter(self._current_episode_config.joint_reference_filter_freqs)
+            return
         while True:
             self._adapter.set_reference_filter(self._thtens(20.0).expand(self._adapter.vec_size(),), vec_mask=vec_mask)
             print(f"Episode Initialization:\n"

@@ -18,6 +18,9 @@
     <arg name="velodyne" default="false" />
     <arg name="camera_front_up" default="false" />
     <arg name="camera_front_down" default="false" />
+    <!-- kyon_urdf/meshes subfolder of the collision meshes: collision, collision_simplified (100 faces),
+         collision_extrasimplified (50 faces) -->
+    <arg name="collision_mesh_subfolder" default="collision" />
     <arg name="extra_xml_cmd" default=""/>
     <arg name="target_rtf" default=""/>
     <!-- The command the URDF is compiled with, given the arguments above and then urdf_extra_args. The default
@@ -32,10 +35,14 @@
     <arg name="enable_mjctl" default="false"/>
     <arg name="enable_heightscan" default="false"/>
     <arg name="headless" default="false"/>
+    <!-- MuJoCo Studio web viewer instead of the native window, served on web_port of all interfaces without
+         authentication: reach it through an ssh tunnel (ssh -L 8080:localhost:8080 HOST) -->
+    <arg name="web_viewer" default="false"/>
+    <arg name="web_port" default="8080"/>
 
     <!-- Load the URDF/SRDF into the ROS Parameter Server -->
     <let name="urdf_command"
-        value="$(var urdf_xacro_cmd) floating_joint:=true upper_body:=$(var arms) legs:=$(var legs) sensors:=$(var sensors) payload:=$(var payload) varta:=$(var varta) dagana:=$(var dagana) feet:=$(var feet) wheels:=$(var wheels) steering_wheels:=$(var steering_wheels) ft_sensors:=$(var ft_sensors) velodyne:=$(var velodyne) camera_front_up:=$(var camera_front_up) camera_front_down:=$(var camera_front_down) add_collision:=true $(var urdf_extra_args)" />
+        value="$(var urdf_xacro_cmd) floating_joint:=true upper_body:=$(var arms) legs:=$(var legs) sensors:=$(var sensors) payload:=$(var payload) varta:=$(var varta) dagana:=$(var dagana) feet:=$(var feet) wheels:=$(var wheels) steering_wheels:=$(var steering_wheels) ft_sensors:=$(var ft_sensors) velodyne:=$(var velodyne) camera_front_up:=$(var camera_front_up) camera_front_down:=$(var camera_front_down) add_collision:=true collision_mesh_subfolder:=$(var collision_mesh_subfolder) $(var urdf_extra_args)" />
 
     <let name="srdf_command"
         value="xacro $(find-pkg-share kyon_srdf)/srdf/kyon.srdf.xacro floating_joint:=true upper_body:=$(var arms) legs:=$(var legs) sensors:=$(var sensors) payload:=$(var payload) dagana:=$(var dagana) feet:=$(var feet) wheels:=$(var wheels) steering_wheels:=$(var steering_wheels) ft_sensors:=$(var ft_sensors) velodyne:=$(var velodyne)" />
@@ -51,6 +58,12 @@
 
     <let name="headless_flag" value="--headless" if="$(var headless)"/>
     <let name="headless_flag" value="" unless="$(var headless)"/>
+
+    <!-- separate flags, as each substitution reaches the simulator as a single argument -->
+    <let name="web_viewer_flag" value="--web-viewer" if="$(var web_viewer)"/>
+    <let name="web_viewer_flag" value="" unless="$(var web_viewer)"/>
+    <let name="web_port_flag" value="--web-port=$(var web_port)" if="$(var web_viewer)"/>
+    <let name="web_port_flag" value="" unless="$(var web_viewer)"/>
 
     <let name="target_rtf_flag" value="--target-rtf=$(var target_rtf)" if="$(eval '&quot;$(var target_rtf)&quot; != &quot;&quot;')"/>
     <let name="target_rtf_flag" value="" unless="$(eval '&quot;$(var target_rtf)&quot; != &quot;&quot;')"/>
@@ -70,7 +83,7 @@
         --detect-spawn-locations 
         --dump-model ./MUJOCO_MODEL.txt
         --pose-link cube pelvis
-        $(var extra_xml_flag) $(var mjctl_flag) $(var terrain_scan_body_flag) $(var headless_flag) $(var target_rtf_flag)" >
+        $(var extra_xml_flag) $(var mjctl_flag) $(var terrain_scan_body_flag) $(var headless_flag) $(var web_viewer_flag) $(var web_port_flag) $(var target_rtf_flag)" >
         <env name="PYTHONUNBUFFERED" value="1" />
     </executable>
 

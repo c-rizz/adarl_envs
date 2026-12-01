@@ -50,4 +50,4 @@ fi
 uv venv --python 3.13 "virtualenv/$VENV_NAME"
 . "virtualenv/$VENV_NAME/bin/activate"
 uv pip install -e src/adarl -e src/adarl_envs -e src/rreal -e src/pydescriptions
-uv pip install -r src/adarl/requirements_py313.txt
+uv pip install -r src/adarl/requirements_py313_mj401.txt

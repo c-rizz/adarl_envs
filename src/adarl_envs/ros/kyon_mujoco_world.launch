@@ -32,6 +32,10 @@
     <arg name="enable_mjctl" default="false"/>
     <arg name="enable_heightscan" default="false"/>
     <arg name="headless" default="false"/>
+    <!-- MuJoCo Studio web viewer instead of the native window, served on web_port of all interfaces without
+         authentication: reach it through an ssh tunnel (ssh -L 8080:localhost:8080 HOST) -->
+    <arg name="web_viewer" default="false"/>
+    <arg name="web_port" default="8080"/>
 
     <!-- Load the URDF/SRDF into the ROS Parameter Server -->
     <let name="urdf_command"
@@ -52,6 +56,12 @@
     <let name="headless_flag" value="--headless" if="$(var headless)"/>
     <let name="headless_flag" value="" unless="$(var headless)"/>
 
+    <!-- separate flags, as each substitution reaches the simulator as a single argument -->
+    <let name="web_viewer_flag" value="--web-viewer" if="$(var web_viewer)"/>
+    <let name="web_viewer_flag" value="" unless="$(var web_viewer)"/>
+    <let name="web_port_flag" value="--web-port=$(var web_port)" if="$(var web_viewer)"/>
+    <let name="web_port_flag" value="" unless="$(var web_viewer)"/>
+
     <let name="target_rtf_flag" value="--target-rtf=$(var target_rtf)" if="$(eval '&quot;$(var target_rtf)&quot; != &quot;&quot;')"/>
     <let name="target_rtf_flag" value="" unless="$(eval '&quot;$(var target_rtf)&quot; != &quot;&quot;')"/>
 
@@ -69,6 +79,8 @@
         $(var mjctl_flag)
         $(var terrain_scan_body_flag)
         $(var headless_flag)
+        $(var web_viewer_flag)
+        $(var web_port_flag)
         $(var target_rtf_flag)
         " >
         <env name="PYTHONUNBUFFERED" value="1" />

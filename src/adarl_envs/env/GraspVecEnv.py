@@ -7,7 +7,7 @@ from adarl.adapters.BaseVecSimulationAdapter import BaseVecSimulationAdapter, Mo
 from adarl.utils.utils import (LinkState, to_string_tensor, th_quat_rotate, th_quat_conj, vector_projection, isinstance_noimport,
                                quat_xyzw_between_vecs_py, masked_assign, quat_mul_xyzw, quat_angle_xyzw, ros_rpy_to_quaternion_xyzw_th,
                                average_two_quaternions, dataclass2dict, pure_yaw_quaternion_xyzw_th, distr_is_constant,
-                               distr_to_tensor, distr_minmax)
+                               distr_to_tensor, distr_minmax, expand_default_dict)
 from adarl.utils.dbg.dbg_checks import dbg_check_size, dbg_check, dbg_run
 import adarl.utils.utils
 from adarl.utils.vec_state_helper import ThBoxStateHelper, StateNoiseGenerator, unnormalize, normalize
@@ -33,6 +33,7 @@ from pathlib import Path
 from adarl_envs.env.env_utils import flattened_joint_penalty_reward
 from adarl.utils.dbg.dbg_checks import dbg_check_finite
 from adarl_envs.env.env_utils import double_bell_reward
+from adarl_envs.utils.red_cube_locator import locate_red_cube
 from adarl.utils.base_utils import record_time, print_recorded_times, record_region_start, record_region_end, clear_recorded_times, trace_malloc_diffs
 
 import os
@@ -92,7 +93,8 @@ class GrapVecEnvInitArgs():
     observe_object_pose : bool = False
     """Observe the object position and orientation. Mutually exclusive with observe_object_position."""
     observe_object_position : bool = False
-    """Observe the object position only, without its orientation (the privileged group keeps both).
+    """Observe the object position only, without its orientation (the privileged group keeps both), as the
+    VIEWED_OBJECT_POS field: the true position, or the last seen one with object_position_needs_view.
     Mutually exclusive with observe_object_pose."""
     noise_object_pos_ep_mustd_step_std : tuple[float, float, float] = (0.0, 0.0, 0.0)
     """Error added to the object position observe_object_pose and observe_object_position observe, in meters, as
@@ -113,6 +115,14 @@ class GrapVecEnvInitArgs():
     more than object_view_depth_tolerance_m."""
     object_view_depth_tolerance_m : float = 0.01
     """How much nearer than the object the render can be at one of its pixels before the pixel counts as hidden."""
+    object_position_from_red_cube : bool = False
+    """Observe the object position as red_cube_locator finds it in the head camera's RGB-D frame, taking the reddest
+    object in view as the cube: when it finds none, the observation keeps the body-relative position last found, and
+    before the first one of the episode the middle of the manipulation area, as with object_position_needs_view. Only
+    the base group is affected. For a real kyon, whose adapter gets the head camera from a real camera
+    (get_camera_info), with color and depth; needs observe_object_position and a single environment. The object pose
+    everything else uses still follows object_pose_from_adapter: with it on (e.g. a simulation's through simpleposes),
+    the locator's error against it is reported in the infos as located_obj_err."""
     observe_camera : bool = False
     use_gray_cam : bool = False
     """Observe a grayscale camera image. Grayscale is used anyway when use_depth_cam is not set;
@@ -270,9 +280,13 @@ class GrapVecEnvInitArgs():
     reward_object_lift_height : float = 0.02
     """Lift, in meters, at which reward_object_lift_weight reaches its maximum."""
     reward_manipulator_ground_contact_weight : float = 0.0
-    """Penalty for any of the manipulator links (manipulator_all_links) touching the ground: -1 while at
-    least one does, 0 otherwise. 0.0 disables it. Needs gripper_ground_collision, without which the
-    links pass through the ground and never touch it."""
+    """Penalty for any of the manipulator links (manipulator_all_links) touching the ground, or the table with
+    spawn_table: -1 while at least one does, 0 otherwise. 0.0 disables it. Needs gripper_ground_collision, without
+    which the links pass through the ground and the table and never touch them."""
+    reward_joint_torque_joint_weights : float | dict[tuple[str,str] | str, float] | None = None
+    """Per-joint weights of the joint torque penalty (reward_joint_torque_weight), each multiplying its joint's
+    squared torque, keyed by (model, joint) with a "default" for the others, or one weight for all. None weights every
+    joint 1."""
     reward_feet_ground_contact_weight : float = 0.0
     """Reward for the feet (feet_contact_links) touching the ground: the fraction of them that do, so 1 with
     all of them down. 0.0 disables it."""
@@ -282,6 +296,15 @@ class GrapVecEnvInitArgs():
     reward_knee_ground_contact_weight : float = 0.0
     """Penalty for any of knee_contact_links touching the ground: -1 while at least one does, 0 otherwise.
     0.0 disables it."""
+    self_collision : bool = False
+    """The robot's links collide with each other (BaseVecSimulationAdapter.set_self_collisions), except each link
+    with its parent and self_collision_excluded_pairs. Only with simulation adapters: with the others the robot is
+    never seen touching itself."""
+    self_collision_excluded_pairs : list[tuple[tuple[str,str],tuple[str,str]]] = dataclasses.field(default_factory=list)
+    """Pairs of robot links that never collide, e.g. links whose collision geometries overlap in any pose."""
+    reward_self_collision_weight : float = 0.0
+    """Penalty for the robot touching itself: -1 while any two of its links touch, 0 otherwise. 0.0 disables it.
+    Needs self_collision."""
     reward_joint_stand_position_weight : float = 0.0
     """Reward for the controlled joints being at their homing position, only in the blind episodes (see
     blind_episodes_ratio): without seeing the object, the arm should stay at home. It is exp(-m/0.05), with m
@@ -322,7 +345,9 @@ class GrapVecEnvInitArgs():
     obs_camera_resolution : int = 64
     obs_camera_render_resolution : int = 64
     gripper_ground_collision : bool = True
-    
+    """The manipulator links (manipulator_all_links) collide with the ground, and with the table with spawn_table.
+    Off, they pass through both."""
+
 
 @dataclass
 class GraspAdapterData:
@@ -339,6 +364,8 @@ class GraspAdapterData:
     """One column per manipulator link, ordered as manipulator_all_links."""
     knees_touching_ground : th.Tensor
     """One column per knee link, ordered as knee_contact_links, or a single zero column without any."""
+    self_touching : th.Tensor
+    """(vec_size, 1): whether the robot touches itself, always 0 without self_collision."""
     obs_gray_image : th.Tensor | None
     obs_depth_image : th.Tensor | None
     obs_unaltered_depth_image : th.Tensor | None
@@ -347,7 +374,14 @@ class GraspAdapterData:
     obs_unaltered_gray_image : th.Tensor | None
     """The grayscale image without visual randomizations. Only produced when privileged_unaltered_camera is set."""
     object_view_pixels : th.Tensor | None
-    """Pixels of the head camera render that show the object, shape (vec,). Only produced with object_position_needs_view."""
+    """Pixels of the head camera render that show the object, shape (vec,). Only produced with object_position_needs_view,
+    or with object_position_from_red_cube, as the pixels the cube was located from (zero when it was not found)."""
+    located_object_pos : th.Tensor | None = None
+    """The object position relative to the main body as red_cube_locator finds it, shape (vec, 3), zero when it is not
+    found. Only produced with object_position_from_red_cube."""
+
+KYON_HEAD_CAMERA_FRAME = "zed_front_down_left_camera_frame"
+"""The front-down ZED X Mini's left imager frame, where kyon's head camera is. Attached to the pelvis by fixed joints."""
 
 def _camera_hfov_deg(camera_model : str | None) -> float:
     """Horizontal field of view of the observation camera: the real camera's, or a generic 70 deg."""
@@ -369,6 +403,7 @@ class GraspVecEnv(RobotVecEnv):
     STATE_FEET = "feet"
     STATE_GRIPPER = "gripper"
     STATE_KNEES = "knees"
+    STATE_SELF_COLLISION = "self_collision"
     STATE_GRIPPER_POINTS = "gripper_points"
     STATE_OBJECT_LIFT = "object_lift"
     STATE_CAMERA = "camera"
@@ -448,6 +483,7 @@ class GraspVecEnv(RobotVecEnv):
         manipulator_ground_contact : th.Tensor
         feet_ground_contact : th.Tensor
         knee_ground_contact : th.Tensor
+        self_collision : th.Tensor
         object_lift : th.Tensor
         joint_stand_position : th.Tensor
         joint_stand_velocity : th.Tensor
@@ -498,7 +534,7 @@ class GraspVecEnv(RobotVecEnv):
                                     "GRIPPER_POS",
                                     "GRIPPER_ROT_X",
                                     "GRIPPER_ROT_Y",
-                                    "VIEWED_OBJECT_POS" # the object position as last seen by the head camera, see object_position_needs_view
+                                    "VIEWED_OBJECT_POS" # the object position observe_object_position observes: as last seen by the head camera with object_position_needs_view, else the true one
                                     ], start=0)
     GRASPING_VELOCITIES = IntEnum(  "GRASPING_VELOCITIES", [
                                     "OBJECT_LINVEL",
@@ -514,6 +550,8 @@ class GraspVecEnv(RobotVecEnv):
                                     "GROUND_CONTACT"], start=0)
 
     KNEES = IntEnum("KNEES", [      "GROUND_CONTACT"], start=0)
+
+    SELF_COLLISION = IntEnum("SELF_COLLISION", ["CONTACT"], start=0)
 
     BLIND = IntEnum("BLIND", [      "BLIND"], start=0)
 
@@ -619,6 +657,9 @@ class GraspVecEnv(RobotVecEnv):
             raise ValueError(f"privileged_unaltered_camera needs the grayscale image to be observed, got "
                              f"observe_camera={grasp_init_args.observe_camera}, use_gray_cam={grasp_init_args.use_gray_cam}, "
                              f"use_depth_cam={grasp_init_args.use_depth_cam}")
+        # Set by _check_published_camera when a real camera publishes at a larger resolution than the render,
+        # whose frames are then downscaled to the render resolution before anything else
+        self._published_camera_hw : tuple[int,int] | None = None
         # The crop is a fixed window on a fixed render resolution, so resolve it once here.
         self._obs_camera_crop_rows_cols : tuple[slice,slice] | None = None
         if grasp_init_args.obs_camera_crop is not None:
@@ -686,6 +727,7 @@ class GraspVecEnv(RobotVecEnv):
                 manipulator_ground_contact = self._thtens(grasp_init_args.reward_manipulator_ground_contact_weight),
                 feet_ground_contact = self._thtens(grasp_init_args.reward_feet_ground_contact_weight),
                 knee_ground_contact = self._thtens(grasp_init_args.reward_knee_ground_contact_weight),
+                self_collision = self._thtens(grasp_init_args.reward_self_collision_weight),
                 object_lift = self._thtens(grasp_init_args.reward_object_lift_weight),
                 joint_stand_position = self._thtens(grasp_init_args.reward_joint_stand_position_weight),
                 joint_stand_velocity = self._thtens(grasp_init_args.reward_joint_stand_velocity_weight)
@@ -724,16 +766,37 @@ class GraspVecEnv(RobotVecEnv):
             self._object_view_window_offsets = th.arange(-radius_px, radius_px+1, device=th_device)
             self._last_seen_object_pos = self._thtens(self._obj_pose_placeholder[:3]).repeat(num_envs, 1)
             self._object_in_view = self._thzeros((num_envs,))
+        if grasp_init_args.object_position_from_red_cube:
+            if grasp_init_args.object_position_needs_view:
+                raise ValueError("object_position_from_red_cube and object_position_needs_view are mutually exclusive: the "
+                                 "first finds the object in a real camera's images, the second in a simulated camera's view")
+            if not grasp_init_args.observe_object_position or grasp_init_args.observe_object_pose:
+                raise ValueError(f"object_position_from_red_cube needs observe_object_position, and not observe_object_pose: "
+                                 f"the locator gives no orientation. Got observe_object_position="
+                                 f"{grasp_init_args.observe_object_position}, observe_object_pose={grasp_init_args.observe_object_pose}")
+            if num_envs != 1 or not hasattr(adapter, "get_camera_info"):
+                raise ValueError(f"object_position_from_red_cube needs a single environment and an adapter that gets the head "
+                                 f"camera from a real camera (get_camera_info), got {num_envs} environments and a "
+                                 f"{type(adapter).__name__}")
+            if robot_init_args.robot_name != "kyon":
+                raise ValueError(f"object_position_from_red_cube is only implemented for kyon, whose head camera is fixed to "
+                                 f"the body, got {robot_init_args.robot_name}")
+            self._last_seen_object_pos = self._thtens(self._obj_pose_placeholder[:3]).repeat(num_envs, 1)
+            self._object_in_view = self._thzeros((num_envs,))
+            self._located_object_err = -self._thones((num_envs,))
+            self._red_cube_camera = None # the head camera's intrinsics and body-relative pose, taken at the first frame
         if robot_init_args.enable_link_collisions is None:
             robot_init_args.enable_link_collisions = []
         cube_colliding_links = ([self._grasping_conf.table_link] if grasp_init_args.spawn_table
                                 else [robot_init_args.ground_link])
         cube_colliding_links += self._grasping_conf.grasping_init_args.manipulator_all_links
         robot_init_args.enable_link_collisions.append((self._grasping_conf.grasping_init_args.target_object_link, cube_colliding_links))
-        # The manipulator must not pass through the floor either
+        # The manipulator must not pass through the floor, or the table, either
         if self._grasping_conf.grasping_init_args.gripper_ground_collision:
+            manipulator_colliding_links = ([robot_init_args.ground_link, self._grasping_conf.table_link]
+                                           if grasp_init_args.spawn_table else [robot_init_args.ground_link])
             for link in self._grasping_conf.grasping_init_args.manipulator_all_links:
-                robot_init_args.enable_link_collisions.append((link, [robot_init_args.ground_link]))
+                robot_init_args.enable_link_collisions.append((link, manipulator_colliding_links))
         elif grasp_init_args.reward_manipulator_ground_contact_weight != 0.0:
             raise ValueError("reward_manipulator_ground_contact_weight needs gripper_ground_collision: without it the "
                              "manipulator links pass through the ground and never touch it")
@@ -741,6 +804,9 @@ class GraspVecEnv(RobotVecEnv):
             raise ValueError("reward_feet_ground_contact_weight needs feet_contact_links: without them no foot is checked")
         if grasp_init_args.reward_knee_ground_contact_weight != 0.0 and len(grasp_init_args.knee_contact_links) == 0:
             raise ValueError("reward_knee_ground_contact_weight needs knee_contact_links: without them no knee is checked")
+        if grasp_init_args.reward_self_collision_weight != 0.0 and not grasp_init_args.self_collision:
+            raise ValueError("reward_self_collision_weight needs self_collision: without it the robot's links pass "
+                             "through each other and never touch")
         # Enable physical collisions between each foot and the ground so the feet (e.g. the legs,
         # when spawned) rest on the floor instead of passing through it.
         for foot in grasp_init_args.feet_contact_links:
@@ -761,6 +827,9 @@ class GraspVecEnv(RobotVecEnv):
             # _set_current_ep_config then replaces its sampled ratio with one from its own distribution.
             if object_link not in robot_init_args.randomized_mass_links:
                 robot_init_args.randomized_mass_links = list(robot_init_args.randomized_mass_links) + [object_link]
+        # Square roots of reward_joint_torque_joint_weights, in the order of joints_agent_controlled, which is only
+        # resolved by super().__init__: None until then, and with no weights
+        self._joint_torque_weights_sqrt : th.Tensor | None = None
         # Set before super().__init__, which already samples the first episode configuration
         self._object_mass_ratio_distribution : DistributionDefTh | None = (
             distr_to_tensor(object_mass_distr, device=th_device, dtype=th.float32)
@@ -778,6 +847,20 @@ class GraspVecEnv(RobotVecEnv):
             robot_init_args.randomized_scale_ratios = object_scale_distr
             robot_init_args.randomized_scale_uniform = grasp_init_args.randomized_object_scale_uniform
         super().__init__(robot_init_args) # starts the adapter up
+        torque_joint_weights = grasp_init_args.reward_joint_torque_joint_weights
+        if torque_joint_weights is not None:
+            controlled_joints = self._configuration.joints_agent_controlled
+            if isinstance(torque_joint_weights, dict):
+                unknown = [k for k in torque_joint_weights if k != "default" and k not in controlled_joints]
+                if unknown:
+                    raise ValueError(f"reward_joint_torque_joint_weights has joints that are not agent-controlled: {unknown}, "
+                                     f"the controlled ones are {list(controlled_joints)}")
+            weights_dict = expand_default_dict(float(torque_joint_weights) if not isinstance(torque_joint_weights, dict)
+                                               else torque_joint_weights, controlled_joints)
+            if any(w < 0 for w in weights_dict.values()):
+                raise ValueError(f"reward_joint_torque_joint_weights must be non-negative, got {weights_dict}")
+            self._joint_torque_weights_sqrt = th.sqrt(self._thtens([weights_dict[jn] for jn in controlled_joints]))
+            ggLog.info(f"joint torque penalty weights: {weights_dict}")
         if object_mass_randomized and not self._model_randomization_enabled:
             raise ValueError("randomized_object_mass_ratios rides on the robot's model randomization, which is "
                              "disabled: no mass, friction, com or dof randomization is set")
@@ -789,6 +872,9 @@ class GraspVecEnv(RobotVecEnv):
 
     CAMERA_FOV_TOLERANCE_DEG = 1.0
     """How far a real camera's field of view may be from the simulated one before it is refused."""
+    CAMERA_ASPECT_TOLERANCE = 0.01
+    """Relative difference allowed between the aspect ratio a real camera publishes at and the render's, when it
+    publishes at a larger resolution that is downscaled to the render's."""
 
     def _check_published_camera(self):
         """Check the camera an adapter publishes against the simulated one it stands in for.
@@ -809,9 +895,15 @@ class GraspVecEnv(RobotVecEnv):
         sim_fovy = _fov_deg(_camera_hfov_deg(self._grasping_conf.obs_camera_model),
                             render_hw[0], render_hw[1])
         if (info.height, info.width) != tuple(render_hw):
-            raise RuntimeError(f"camera '{self._observation_camera}' is published at {info.width}x{info.height} "
-                               f"(width x height), but the policy is trained on {render_hw[1]}x{render_hw[0]}: "
-                               f"publish at that resolution, since the crop and the resize are done here")
+            aspect_err = abs((info.width/info.height)/(render_hw[1]/render_hw[0]) - 1)
+            if info.height < render_hw[0] or info.width < render_hw[1] or aspect_err > self.CAMERA_ASPECT_TOLERANCE:
+                raise RuntimeError(f"camera '{self._observation_camera}' is published at {info.width}x{info.height} "
+                                   f"(width x height), but the policy is trained on a {render_hw[1]}x{render_hw[0]} "
+                                   f"render: publish at that resolution, or at a larger one with the same aspect "
+                                   f"ratio (within {self.CAMERA_ASPECT_TOLERANCE:.0%}), which is downscaled to it here")
+            self._published_camera_hw = (info.height, info.width)
+            ggLog.info(f"camera '{self._observation_camera}' frames are downscaled from {info.width}x{info.height} "
+                       f"to the {render_hw[1]}x{render_hw[0]} render resolution")
         if abs(info.fovy_deg - sim_fovy) > self.CAMERA_FOV_TOLERANCE_DEG:
             msg = (f"camera '{self._observation_camera}' has a {info.fovy_deg:.2f} deg vertical field "
                    f"of view, but the simulated one has {sim_fovy:.2f} deg (obs_camera_model="
@@ -846,7 +938,8 @@ class GraspVecEnv(RobotVecEnv):
         # They provide the feet-vs-ground contact signal used to gate the feet-slip penalty.
         # Gripper-vs-object contact drives the contact-gated grasping reward, and manipulator-vs-ground
         # contact the ground-contact penalty, knee-vs-ground contact the knee penalty. check_colliding_links()
-        # returns their columns in this order: feet, gripper-object, manipulator-ground, knee-ground.
+        # returns their columns in this order: feet, gripper-object, manipulator-ground, knee-ground, and with the
+        # table manipulator-table, which counts as manipulator-ground contact.
         self._num_feet_collision_pairs = len(self._grasping_conf.grasping_init_args.feet_contact_links)
         gripper_object_collision_pairs = [(self._grasping_conf.grasping_init_args.target_object_link, link)
                                           for link in self._grasping_conf.grasping_init_args.manipulator_all_links]
@@ -856,11 +949,24 @@ class GraspVecEnv(RobotVecEnv):
         knee_ground_collision_pairs = [(knee, self._configuration.init_args.ground_link)
                                        for knee in self._grasping_conf.grasping_init_args.knee_contact_links]
         self._num_knee_collision_pairs = len(knee_ground_collision_pairs)
+        manipulator_table_collision_pairs = ([(link, self._grasping_conf.table_link)
+                                              for link in self._grasping_conf.grasping_init_args.manipulator_all_links]
+                                             if self._grasping_conf.grasping_init_args.spawn_table else [])
+        self._self_collision_col : int | None = None
         if isinstance(self._adapter, BaseVecSimulationAdapter):
             feet_ground_collision_pairs = [(foot, self._configuration.init_args.ground_link)
                                            for foot in self._grasping_conf.grasping_init_args.feet_contact_links]
-            self._adapter.set_monitored_collision_pairs(feet_ground_collision_pairs + gripper_object_collision_pairs
-                                                        + manipulator_ground_collision_pairs + knee_ground_collision_pairs)
+            monitored_pairs = (feet_ground_collision_pairs + gripper_object_collision_pairs
+                               + manipulator_ground_collision_pairs + knee_ground_collision_pairs
+                               + manipulator_table_collision_pairs)
+            if self._grasping_conf.grasping_init_args.self_collision:
+                # The robot against itself is one more column, last: any contact between two of its links
+                robot_name = self._configuration.init_args.robot_name
+                self._adapter.set_self_collisions([robot_name],
+                                                  self._grasping_conf.grasping_init_args.self_collision_excluded_pairs)
+                self._self_collision_col = len(monitored_pairs)
+                monitored_pairs = monitored_pairs + [(robot_name, robot_name)]
+            self._adapter.set_monitored_collision_pairs(monitored_pairs)
         super()._build()
         # Resolve the gripper joints into their column in STATE_ROBOT (ordered as joints_agent_controlled).
         controlled_joints = [tuple(j) for j in self._configuration.joints_agent_controlled]
@@ -887,7 +993,8 @@ class GraspVecEnv(RobotVecEnv):
                                                                                               self._grasping_conf.grasping_init_args.feet_bottom_links)
         monitored_cameras = []
         if (self._grasping_conf.grasping_init_args.observe_camera or self._grasping_conf.use_head_cam_as_ui_camera
-                or self._grasping_conf.grasping_init_args.object_position_needs_view):
+                or self._grasping_conf.grasping_init_args.object_position_needs_view
+                or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
             monitored_cameras.append(self._head_camera_name)
         if not self._grasping_conf.use_head_cam_as_ui_camera:
             monitored_cameras.append(self._grasp_ui_camera_name)
@@ -1004,8 +1111,7 @@ class GraspVecEnv(RobotVecEnv):
                                         self.GRASPING_OBS.OBJECT_ROT_X,
                                         self.GRASPING_OBS.OBJECT_ROT_Y]
         elif self._grasping_conf.grasping_init_args.observe_object_position:
-            base_observable_fields += [ self.GRASPING_OBS.VIEWED_OBJECT_POS if self._grasping_conf.grasping_init_args.object_position_needs_view
-                                        else self.GRASPING_OBS.OBJECT_POS]
+            base_observable_fields += [ self.GRASPING_OBS.VIEWED_OBJECT_POS]
         if self._grasping_conf.grasping_init_args.observe_initial_object_pose:
             base_observable_fields += [ self.GRASPING_OBS.INITIAL_OBJ_POS,
                                         self.GRASPING_OBS.INITIAL_OBJ_ROT_X,
@@ -1032,8 +1138,8 @@ class GraspVecEnv(RobotVecEnv):
                                                             })
         object_pos_noise = self._grasping_conf.grasping_init_args.noise_object_pos_ep_mustd_step_std
         grasping_obs_base_noise = None
-        observed_pos_field = (self.GRASPING_OBS.VIEWED_OBJECT_POS if self.GRASPING_OBS.VIEWED_OBJECT_POS in base_observable_fields
-                              else self.GRASPING_OBS.OBJECT_POS)
+        observed_pos_field = (self.GRASPING_OBS.OBJECT_POS if self._grasping_conf.grasping_init_args.observe_object_pose
+                              else self.GRASPING_OBS.VIEWED_OBJECT_POS)
         if observed_pos_field in base_observable_fields and any(v != 0 for v in object_pos_noise):
             grasping_obs_fields = [f for f in self.GRASPING_OBS]
             object_pos_idx = grasping_obs_fields.index(observed_pos_field)
@@ -1157,6 +1263,28 @@ class GraspVecEnv(RobotVecEnv):
         # Knee-ground contacts only drive the knee contact penalty, so they are not observed.
         self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_KNEES,
                                                              knees_state_helper,
+                                                             obs_defs={"base":{"observable":False,"concatenate":False,"noise":None},
+                                                                       "privileged":{"observable":False,"concatenate":False,"noise":None}})
+
+        self_collision_state_helper = ThBoxStateHelper( field_names=[e for e in self.SELF_COLLISION],
+                                              dtype=self._obs_dtype,
+                                              th_device=self._th_device,
+                                              field_size=(1,),
+                                              fields_minmax={ self.SELF_COLLISION.CONTACT: [0, 1]},
+                                              vec_size=adapter.vec_size(),
+                                              history_length=1,
+                                              observation_definitions={
+                                                "base": ThBoxStateHelper.SimpleObsDef(
+                                                        obs_history_length=1,
+                                                        observable_fields=None,
+                                                        observable_subfields=None),
+                                                "privileged": ThBoxStateHelper.SimpleObsDef(
+                                                        obs_history_length=1,
+                                                        observable_fields=None,
+                                                        observable_subfields=None)})
+        # The robot touching itself only drives the self collision penalty, so it is not observed.
+        self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_SELF_COLLISION,
+                                                             self_collision_state_helper,
                                                              obs_defs={"base":{"observable":False,"concatenate":False,"noise":None},
                                                                        "privileged":{"observable":False,"concatenate":False,"noise":None}})
 
@@ -1448,6 +1576,11 @@ class GraspVecEnv(RobotVecEnv):
         """Grayscale in [0,1] of shape (vec, H, W) from a rendering of shape (vec, H, W, C)."""
         if not rgb_vhwc.dtype.is_floating_point:
             rgb_vhwc = rgb_vhwc.to(th.float32) / 255.0
+        if self._published_camera_hw is not None:
+            # A real camera's larger frame, brought to the render resolution the crop is defined on
+            rgb_vhwc = th.nn.functional.interpolate(rgb_vhwc.permute(0, 3, 1, 2),
+                                                    size=self._grasping_conf.obs_camera_render_resolution_hw,
+                                                    mode="area").permute(0, 2, 3, 1)
         # getRenderings gives HWC RGB (vec, H, W, 3); the CAMERA field is a single plane, so
         # collapse RGB -> one grayscale channel.
         return self._resize_to_obs(self._crop_to_obs(rgb_vhwc))[..., :3] @ self._rgb_to_gray_w
@@ -1473,6 +1606,10 @@ class GraspVecEnv(RobotVecEnv):
         # pixels together with the valid ones, dragging the depth around every hole
         # towards 0. Cropped after any degradation: the artifacts belong to the whole
         # sensor frame, and the occlusion shadows need the neighbours a crop would cut.
+        if self._published_camera_hw is not None:
+            # A real camera's larger frame, brought to the render resolution the crop is defined on. After the
+            # range gate, which has turned +inf into the range maximum, so the weighted mean stays finite.
+            depth_m = resize_depth_masked(depth_m, self._grasping_conf.obs_camera_render_resolution_hw)
         depth_m = resize_depth_masked(self._crop_to_obs(depth_m), self._grasping_conf.obs_camera_resolution_hw)
         # Normalized over depth_range_m. The range gate leaves every measurement strictly
         # positive, so a 0 is always INVALID_DEPTH. As float32 the range minimum also maps to
@@ -1580,8 +1717,18 @@ class GraspVecEnv(RobotVecEnv):
             feet_touching_ground = collisions[:, :self._num_feet_collision_pairs]
             gripper_touching_object = collisions[:, self._num_feet_collision_pairs:gripper_pairs_end]
             manipulator_touching_ground = collisions[:, gripper_pairs_end:manipulator_pairs_end]
-            knees_touching_ground = collisions[:, manipulator_pairs_end:manipulator_pairs_end+self._num_knee_collision_pairs]
+            knees_pairs_end = manipulator_pairs_end+self._num_knee_collision_pairs
+            knees_touching_ground = collisions[:, manipulator_pairs_end:knees_pairs_end]
+            if self._grasping_conf.grasping_init_args.spawn_table:
+                # Touching the table counts as touching the ground: the arm must not lean on either
+                manipulator_touching_table = collisions[:, knees_pairs_end:knees_pairs_end+self._num_gripper_collision_pairs]
+                manipulator_touching_ground = th.maximum(manipulator_touching_ground, manipulator_touching_table)
+            if self._self_collision_col is not None:
+                self_touching = collisions[:, self._self_collision_col:self._self_collision_col+1]
+            else:
+                self_touching = self._thzeros((self.num_envs, 1))
         else:
+            self_touching = self._thzeros((self.num_envs, 1))
             feet_touching_ground = self._thzeros((self.num_envs, self._num_feet_collision_pairs))
             gripper_touching_object = self._thzeros((self.num_envs, self._num_gripper_collision_pairs))
             manipulator_touching_ground = self._thzeros((self.num_envs, self._num_gripper_collision_pairs))
@@ -1656,6 +1803,9 @@ class GraspVecEnv(RobotVecEnv):
             else:
                 view_depth = self._adapter.get_camera_images([self._head_camera_name], rgb=False, depth=True).depth[0]
             object_view_pixels = self._object_view_pixels(self._rendering_to_metric_depth(view_depth))
+        located_object_pos = None
+        if self._grasping_conf.grasping_init_args.object_position_from_red_cube:
+            located_object_pos, object_view_pixels = self._locate_red_cube()
 
         if self._grasping_conf.grasping_init_args.blind_episodes_ratio > 0:
             sighted = (1-self._grasping_episode_config.blind).view(self.num_envs,1,1)
@@ -1680,11 +1830,40 @@ class GraspVecEnv(RobotVecEnv):
                                 gripper_touching_object = gripper_touching_object,
                                 manipulator_touching_ground = manipulator_touching_ground,
                                 knees_touching_ground = knees_touching_ground,
+                                self_touching = self_touching,
                                 obs_gray_image = obs_gray_image,
                                 obs_depth_image = obs_depth_image,
                                 obs_unaltered_depth_image = obs_unaltered_depth_image,
                                 obs_unaltered_gray_image = obs_unaltered_gray_image,
-                                object_view_pixels = object_view_pixels)
+                                object_view_pixels = object_view_pixels,
+                                located_object_pos = located_object_pos)
+
+    def _locate_red_cube(self) -> tuple[th.Tensor, th.Tensor]:
+        """Position of the red cube relative to the main body, as red_cube_locator finds it in the head camera's latest
+        RGB-D frame, shape (1, 3), and the number of pixels it was found from, shape (1,). Both are zero when it is not
+        found. See object_position_from_red_cube."""
+        if self._red_cube_camera is None:
+            info = self._adapter.get_camera_info(self._head_camera_name)
+            if info.rgb_channels != 3 or not info.has_depth:
+                raise RuntimeError(f"object_position_from_red_cube needs color and depth from camera '{self._head_camera_name}', "
+                                   f"but it is published with rgb_channels={info.rgb_channels}, has_depth={info.has_depth}")
+            # Fixed to the body, so the pose relative to it does not depend on the joints
+            cam_pose = self._robot_model.get_frame_poses_xyzxyzw(self._configuration.main_body_link[1],
+                                                                 [KYON_HEAD_CAMERA_FRAME])[KYON_HEAD_CAMERA_FRAME]
+            self._red_cube_camera = (info.intrinsics, cam_pose)
+            ggLog.info(f"locating the red cube in camera '{self._head_camera_name}' ({info.width}x{info.height}, "
+                       f"{info.intrinsics}), at {cam_pose.round(4).tolist()} from {self._configuration.main_body_link[1]}")
+        intrinsics, cam_pose = self._red_cube_camera
+        renderings = self._adapter.get_camera_images([self._head_camera_name], rgb=True, depth=True)
+        rgb = renderings.rgb[0][0].cpu().numpy()
+        depth_m = renderings.depth[0][0, :, :, 0].cpu().numpy()
+        cube_size = self._cube_base_size*float(self._object_scales_xyz()[0].mean())
+        found = locate_red_cube(rgb, depth_m, intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy,
+                                cam_pose_xyzxyzw=cam_pose, cube_size=cube_size)
+        if found is None:
+            return self._thzeros((1, 3)), self._thzeros((1,))
+        position, pixels = found
+        return self._thtens(position).view(1, 3), self._thtens([float(pixels)])
 
     @override
     def _get_new_instantaneous_state(self, adapter_data):
@@ -1698,6 +1877,7 @@ class GraspVecEnv(RobotVecEnv):
         gripper_touching_object           = adapter_data.gripper_touching_object
         manipulator_touching_ground       = adapter_data.manipulator_touching_ground
         knees_touching_ground             = adapter_data.knees_touching_ground
+        self_touching                     = adapter_data.self_touching
         obs_gray_image                    = adapter_data.obs_gray_image
         obs_depth_image                   = adapter_data.obs_depth_image
         new_inst_state = super()._get_new_instantaneous_state(super_adapter_data)
@@ -1777,13 +1957,25 @@ class GraspVecEnv(RobotVecEnv):
         def _rot_axes(quat_xyzw):
             quat_xyzw = quat_xyzw.expand(self.num_envs, 4)
             return th_quat_rotate(x_axis, quat_xyzw), th_quat_rotate(y_axis, quat_xyzw)
-        if self._grasping_conf.grasping_init_args.object_position_needs_view:
+        grasp_init_args = self._grasping_conf.grasping_init_args
+        if grasp_init_args.object_position_needs_view or grasp_init_args.object_position_from_red_cube:
             # Held relative to the body while the object is not seen, as the robot holds its last detection
             # without odometry: the held value does not follow the body's motion
-            self._object_in_view = (adapter_data.object_view_pixels >=
-                                    self._grasping_conf.grasping_init_args.object_view_min_pixels).to(self._obs_dtype)
+            if grasp_init_args.object_position_from_red_cube:
+                # The locator applies its own minimum of pixels
+                self._object_in_view = (adapter_data.object_view_pixels > 0).to(self._obs_dtype)
+                seen_object_pos = adapter_data.located_object_pos
+                if self._object_pose_from_adapter:
+                    # Against the pose the adapter reports, e.g. the simulator's through simpleposes
+                    self._located_object_err = th.where(self._object_in_view > 0,
+                                                        th.linalg.norm(seen_object_pos - object_pose[:, :3], dim=1),
+                                                        -th.ones_like(self._located_object_err))
+            else:
+                self._object_in_view = (adapter_data.object_view_pixels >=
+                                        grasp_init_args.object_view_min_pixels).to(self._obs_dtype)
+                seen_object_pos = object_pose[:, :3].expand(self.num_envs, 3)
             self._last_seen_object_pos = th.where(self._object_in_view.unsqueeze(1) > 0,
-                                                  object_pose[:, :3].expand(self.num_envs, 3),
+                                                  seen_object_pos,
                                                   self._last_seen_object_pos)
             viewed_object_pos = self._last_seen_object_pos
         else:
@@ -1829,6 +2021,7 @@ class GraspVecEnv(RobotVecEnv):
                                               self.GRIPPER.GROUND_CONTACT:
                                               manipulator_touching_ground.to(self._obs_dtype).expand(self.num_envs, -1)}
         new_inst_state[self.STATE_KNEES] = {self.KNEES.GROUND_CONTACT: knees_touching_ground.to(self._obs_dtype).expand(self.num_envs, -1)}
+        new_inst_state[self.STATE_SELF_COLLISION] = {self.SELF_COLLISION.CONTACT: self_touching.to(self._obs_dtype).expand(self.num_envs, -1)}
 
         if obs_gray_image is not None:
             new_inst_state[self.STATE_CAMERA] = {self.CAMERA_FIELDS.IMAGE: obs_gray_image}
@@ -1934,6 +2127,9 @@ class GraspVecEnv(RobotVecEnv):
         # - K_m represents the "motor constant", in Nm/sqrt(W), K_m = K_t/sqrt(R), so Power = (tau/K_m)^2
         # With this the L2 norm becomes the total copper loss of the motors, in W, same scale as the power reward
         K_m = 2.5 # reasonable froma B1-kyon sized quadruped, maybe, can be compensated by the reward weight
+        if self._joint_torque_weights_sqrt is not None:
+            # Each joint's squared torque weighted by reward_joint_torque_joint_weights
+            avg_cmd_torque = avg_cmd_torque*self._joint_torque_weights_sqrt
         reward_cmdtorque = norm_penalty(avg_cmd_torque/K_m, norm=2.0, power=2.0, squash_max=100000.0,
                                         squash_smoothness=4.0)/joints_num
 
@@ -2007,6 +2203,9 @@ class GraspVecEnv(RobotVecEnv):
         # ---- Feet on the ground, knees off it ----
         reward_feet_ground_contact = state[self.STATE_FEET][:,0,self.FEET.FEET_ON_GROUND].mean(dim=1)
         reward_knee_ground_contact = -state[self.STATE_KNEES][:,0,self.KNEES.GROUND_CONTACT].amax(dim=1)
+
+        # ---- The robot touching itself ----
+        reward_self_collision = -state[self.STATE_SELF_COLLISION][:,0,self.SELF_COLLISION.CONTACT].amax(dim=1)
 
         # ---- Object lifted ----
         object_lift = state[self.STATE_OBJECT_LIFT][:,0,self.OBJECT_LIFT.LIFT,0]
@@ -2102,6 +2301,7 @@ class GraspVecEnv(RobotVecEnv):
             manipulator_ground_contact = reward_manipulator_ground_contact,
             feet_ground_contact = reward_feet_ground_contact,
             knee_ground_contact = reward_knee_ground_contact,
+            self_collision = reward_self_collision,
             object_lift = reward_object_lift,
             joint_stand_position = reward_stand_position,
             joint_stand_velocity = reward_stand_velocity
@@ -2144,7 +2344,8 @@ class GraspVecEnv(RobotVecEnv):
         self._stats["ep_avg_obj_z"] = (self._stats["ep_avg_obj_z"]*(step_counts-1) + obj_z)/step_counts # Elements with step_count == 0 will be inf
         masked_assign(self._stats["ep_avg_obj_z"], starting_eps, obj_z)
 
-        if self._grasping_conf.grasping_init_args.object_position_needs_view:
+        if (self._grasping_conf.grasping_init_args.object_position_needs_view
+                or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
             # Fraction of the episode so far in which the head camera saw the object
             self._stats["ep_obj_in_view"] = (self._stats["ep_obj_in_view"]*(step_counts-1) + self._object_in_view)/step_counts
             masked_assign(self._stats["ep_obj_in_view"], starting_eps, self._object_in_view)
@@ -2191,8 +2392,12 @@ class GraspVecEnv(RobotVecEnv):
         i["obj2hand_dist"] = obj2hand_dist
         i["obj2goal_dist"] = obj2goal_dist
         i["ep_avg_obj_z"] = self._stats["ep_avg_obj_z"] # reported also with minimal_infos, which leaves the stats out
-        if self._grasping_conf.grasping_init_args.object_position_needs_view:
+        if (self._grasping_conf.grasping_init_args.object_position_needs_view
+                or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
             i["ep_obj_in_view"] = self._stats["ep_obj_in_view"]
+        if self._grasping_conf.grasping_init_args.object_position_from_red_cube and self._object_pose_from_adapter:
+            # Distance of the located position from the one the adapter reports, -1 when the cube was not found
+            i["located_obj_err"] = self._located_object_err
 
         sub_rews = {}
         self.compute_rewards(state, sub_rews)
@@ -2252,7 +2457,8 @@ class GraspVecEnv(RobotVecEnv):
         if blind_episodes_ratio > 0:
             blind = (self._thrand((self.num_envs,)) < blind_episodes_ratio).to(self._grasping_episode_config.blind.dtype)
             masked_assign(self._grasping_episode_config.blind, vec_mask, blind)
-        if self._grasping_conf.grasping_init_args.object_position_needs_view:
+        if (self._grasping_conf.grasping_init_args.object_position_needs_view
+                or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
             # Until the object is first seen, the middle of the manipulation area, as with an adapter that cannot report it
             self._last_seen_object_pos = th.where(vec_mask.unsqueeze(1),
                                                   self._thtens(self._obj_pose_placeholder[:3]).expand(self.num_envs, 3),
@@ -2441,6 +2647,17 @@ class GraspVecEnv(RobotVecEnv):
             raise RuntimeError(f"Cannot run simulation initialization on non-simulated adapter")
 
     @override
+    def _realworld_scene_initialization(self, vec_mask : th.Tensor):
+        super()._realworld_scene_initialization(vec_mask = vec_mask)
+        if self._grasping_conf.grasping_init_args.spawn_table:
+            raise RuntimeError(f"spawn_table is set, but the scene set through the real-robot adapter has no table")
+        obj_state = self._thzeros((self.num_envs,1,13))
+        obj_state[:,0,:7] = self._grasping_episode_config.initial_object_pose[:]
+        self._adapter.setLinksStateDirect(link_names=[self._grasping_conf.grasping_init_args.target_object_link],
+                                          link_states_pose_vel=obj_state,
+                                          vec_mask=vec_mask)
+
+    @override
     def get_ui_renderings(self, vec_mask : th.Tensor) -> tuple[list[th.Tensor], th.Tensor]:
         self.set_cam_pose((2.5, 30/180*3.14159, -200/180*3.14159))
         if isinstance(self._adapter, BaseVecSimulationAdapter):
@@ -2554,7 +2771,7 @@ class GraspVecEnv(RobotVecEnv):
                 # the ROS body convention (+x forward, +z up), which is what the camera model uses
                 # too, so no offset or rotation is needed. It exists only when the head cameras are
                 # spawned, through get_kyon_args' spawn_zed_cameras robot option.
-                camera_frame = "zed_front_down_left_camera_frame"
+                camera_frame = KYON_HEAD_CAMERA_FRAME
                 if f'name="{camera_frame}"' not in self._configuration.init_args.robot_description_string:
                     raise RuntimeError(f"the observation camera attaches to '{camera_frame}', but the robot "
                                        f"description does not define it: set the kyon robot option "

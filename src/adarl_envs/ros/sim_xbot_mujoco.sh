@@ -5,7 +5,7 @@
 #
 # The scene defaults to grasp, and the launch arguments go to ros2 launch, e.g. headless:=true. From a terminal it
 # runs in the foreground and Ctrl+C stops the whole launch; without one, stopping docker exec leaves the launch
-# running in the container. The container is XBOT_CONTAINER (default adarl-jazzy-2404-xbot-mujoco), which is
+# running in the container. web_viewer:=true (web_port:=8080) shows the simulation in a browser instead of a window. The container is XBOT_CONTAINER (default adarl-jazzy-2404-xbot-mujoco), which is
 # started if it is stopped and must mount the home as /home/host.
 container=${XBOT_CONTAINER:-adarl-jazzy-2404-xbot-mujoco}
 scene=${1:-grasp}
@@ -29,6 +29,12 @@ if [ "$(docker inspect -f '{{.State.Running}}' $container)" != true ]; then
 fi
 tty_flags=-i
 [ -t 0 ] && [ -t 1 ] && tty_flags=-it
-exec docker exec $tty_flags -w $ws_container -e DISPLAY=$DISPLAY $container bash -c \
-    '. src/adarl_envs/setup_ros2xbot_sim.sh; . virtualenv/xbot2_mujoco/bin/activate; exec "$0" "$@"' \
+# The whole simulation (simulator, xbot2, camera publisher) runs on the CPUs in SIM_CPUS (taskset list, default the last
+# four cores, 12-15), to keep it away from what else runs on the machine; SIM_CPUS= (empty) leaves it unpinned.
+sim_cpus=${SIM_CPUS-12-15}
+# Without a display (e.g. over ssh, with web_viewer:=true or headless:=true) the simulated cameras need MUJOCO_GL=egl
+exec docker exec $tty_flags -w $ws_container -e DISPLAY=$DISPLAY ${MUJOCO_GL:+-e MUJOCO_GL=$MUJOCO_GL} -e SIM_CPUS=$sim_cpus $container bash -c \
+    '. src/adarl_envs/setup_ros2xbot_sim.sh; . virtualenv/xbot2_mujoco/bin/activate
+     [ -n "$SIM_CPUS" ] && { taskset -c -p "$SIM_CPUS" $$ > /dev/null || exit 1; }
+     "$(dirname "$0")"/set_sim_rt_priorities.sh & exec "$0" "$@"' \
     $script_dir_container/$launcher "$@"

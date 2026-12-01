@@ -222,7 +222,7 @@ class LocomotionVecEnv(RobotVecEnv):
         height_reward_2_settle_point : th.Tensor
         height_reward_2_weight : th.Tensor
         heading_reward_settle_point : th.Tensor
-        vel_reward_goalrelative_weight : th.Tensor
+        reward_vel_goal_relative_weight : th.Tensor
         reward_vel_goal_relative_width : th.Tensor
         reward_vel_goal_relative_width_offset : th.Tensor
         reward_vel_goal_absolute_width : th.Tensor
@@ -458,7 +458,7 @@ class LocomotionVecEnv(RobotVecEnv):
                         height_reward_2_settle_point=self._thtens(0.3), # A wider reward bell
                         height_reward_2_weight=self._thtens(0.5), # weight of the wide reward bell over the narrow one
                         heading_reward_settle_point = self._thtens(3.14159/16), # ~zero reward after this distance (w component of the quat difference)
-                        vel_reward_goalrelative_weight = self._thtens(0.25),
+                        reward_vel_goal_relative_weight = self._thtens(0.5),
                         reward_vel_goal_relative_width = self._thtens(1.5),
                         reward_vel_goal_absolute_width = self._thtens(0.5),
                         reward_vel_goal_relative_width_offset = self._thtens(0.1),
@@ -1518,7 +1518,7 @@ class LocomotionVecEnv(RobotVecEnv):
 
         # ---- Linear Velocity Tracking ----
         # Linear velocity of the pelvis
-        goalrelative_weight = self._loco_conf.vel_reward_goalrelative_weight
+        goalrelative_weight = self._loco_conf.reward_vel_goal_relative_weight
         rel_goal_bell_width = self._loco_conf.reward_vel_goal_relative_width
         rel_goal_offset = self._loco_conf.reward_vel_goal_relative_width_offset
         abs_goal_bell_width = self._loco_conf.reward_vel_goal_absolute_width

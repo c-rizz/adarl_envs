@@ -31,7 +31,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
     position_delta = args["position_delta"]
 
-    world = "flat_ground"
+    world = "pyramids"
     # Standing upright on the rear legs the pelvis is much higher off the ground, and the robot tips
     # over much more easily than the quadruped
     is_humanoid = args["robot"].lower() == "kyon_humanoid"
@@ -48,7 +48,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
     degree2rad = math.pi/180
     eval_freq = 10
-    r = 1.0 # randomization strength
+    r = 0.0 # randomization strength
     n = 1.0 # noise strength
     p = 1.0 # penalties strength
     t = 1.5 # tracking strength
@@ -123,10 +123,10 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "randomized_initial_joint_pose_range" : 0.3,
         "randomized_homing_body_position_minmax_xyz" : ((-50, -18,spawn_clearance_z),(102, 18,spawn_clearance_z)) , #((-6, -18, 0.48), (102, 18, 0.50)), # per-env spawn: x,y over the pyramid field, z is clearance above the local ground. The pyramids start at x=-11: x<-11.5 is plain floor, 1/4 of the box
         "randomized_com_xyz_diff_distribution" : ("normal",([0.,0.,0.],[0.10*r,0.02*r,0.02*r])),
-        "randomized_dof_armature_ratios" :       ("uniform", [0.9*r,1.1*r]),
-        "randomized_dof_damping_ratios":         ("uniform", [0.9*r,1.1*r]),
-        "randomized_dof_frictionloss_ratios":    ("uniform", [0.9*r,1.1*r]),
-        "randomized_friction_slide_spin_roll_ratios" : ("uniform", ([0.8*r,0.8*r,0.8*r],[1.5*r,1.5*r,1.5*r])),
+        "randomized_dof_armature_ratios" :       ("uniform", [1-0.1*r,1+0.1*r]),
+        "randomized_dof_damping_ratios":         ("uniform", [1-0.1*r,1+0.1*r]),
+        "randomized_dof_frictionloss_ratios":    ("uniform", [1-0.1*r,1+0.1*r]),
+        "randomized_friction_slide_spin_roll_ratios" : ("uniform", ([1-0.2*r,1-0.2*r,1-0.2*r],[1+0.5*r,1+0.5*r,1+0.5*r])),
         "randomized_gains_damping_ratio_epstd"       : 0.2*r,
         "randomized_gains_stiffness_ratio_epstd"     : 0.2*r,
         "randomized_mass_ratios" : ("normal", (1.0, 0.1*r)),
@@ -141,6 +141,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_feet_step_height_weight" :          0.0, # replaced by the feet clearance reward (it was 0.5)
         "reward_feet_clearance_weight" :            0.5,
         "feet_clearance_mode" :                     "envelope",
+        "feet_clearance_envelope_speed_mult" :      3.5, # with ~50% stance a swinging foot needs ~2.1x the body speed; 2.0 could not be met by a rounded swing
         "reward_heading_velocity_weight" :          eps,
         "reward_heading_weight" :                   eps,
         "reward_health_weight" :                    0.1,
@@ -293,7 +294,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     #     "num_envs" : 1
     # }
 
-    gamma_long = 0.99
+    gamma_long = 0.98
     gamma_short = 0.95
     if env_builder_args["split_rewards"]:
         # One entry per reward this experiment can enable: SAC builds its per-channel gammas
@@ -415,7 +416,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                     max_grad_norm=0.1,
                                                     log_alpha_grad_clip=0.1,
                                                     alpha_initial_value=0.01,
-                                                    use_biased_analytic_entropy=False
+                                                    use_biased_analytic_entropy=False,
                                                     ),
                     checkpoint_freq=20,
                     collector_device=env_device,

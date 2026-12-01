@@ -171,6 +171,8 @@ def grasp_builder_and_args(args : dict[str,Any]):
     skip_optionals = not args["verbose_recording"]
 
     obs_cam = not args["no_obs_cam"]
+    # Absent for the callers that do not offer it (grasp_evaluate.py, grasp_friction_test.py)
+    red_cube = args.get("object_position_from_red_cube", False)
 
 
     r = 0.0  # randomization strength
@@ -206,8 +208,12 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "allow_object_pose_placeholder" : not obs_cam,
         # On the robot the object pose comes from simpleposes (--simpleposes-url), relative to the main body, the
         # gripper pose from forward kinematics, and there are no link velocities: without the camera the policy
-        # observes the object velocity, which is then zero
-        "object_pose_from_adapter" : True,
+        # observes the object velocity, which is then zero. With --object-position-from-red-cube the observed
+        # position is located in the head camera's images, and simpleposes, if given, only measures its error.
+        # Without simpleposes the object pose is the placeholder, and the object rewards are zero: a camera-based
+        # policy does not observe it.
+        "object_pose_from_adapter" : not realworld or args["simpleposes_url"] is not None,
+        "object_position_from_red_cube" : red_cube,
         "link_velocities_from_adapter" : not realworld,
         "allow_link_velocity_placeholder" : realworld and not obs_cam,
         "noise_action_delay_mustd_std" : (0.008, 0.005*n, 0.0025*n),
@@ -385,13 +391,17 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "video_save_freq" : 1 if record else 0,
         "walltime_factor" : args["rt_factor"],
     })
+    if red_cube and (not realworld or obs_cam or not args["obs_object_position_only"]):
+        raise ValueError("--object-position-from-red-cube locates the object position in the real camera's images: it "
+                         "needs --mode xbot-zmq, --no-obs-cam and --obs-object-position-only")
     if realworld:
-        if obs_cam and args["camzmq_url"] is None:
-            raise ValueError("--mode xbot-zmq observes the camera, so it needs --camzmq-url, the metadata "
+        if (obs_cam or red_cube) and args["camzmq_url"] is None:
+            raise ValueError("--mode xbot-zmq reads the camera, so it needs --camzmq-url, the metadata "
                              "endpoint of the camzmq publisher (e.g. tcp://<camera-host>:5700)")
-        if env_builder_args["object_pose_from_adapter"] and args["simpleposes_url"] is None:
-            raise ValueError("--mode xbot-zmq takes the object pose from the adapter, so it needs --simpleposes-url, "
-                             "the endpoint of the simpleposes publisher (e.g. tcp://<sim-host>:5800)")
+        if not obs_cam and not red_cube and args["simpleposes_url"] is None:
+            raise ValueError("--mode xbot-zmq with --no-obs-cam observes the object pose, so it needs --simpleposes-url, "
+                             "the endpoint of the simpleposes publisher (e.g. tcp://<sim-host>:5800), or "
+                             "--object-position-from-red-cube")
         env_builder_args.update({
             "xbotzmq_remote_ip" : args["xbotzmq_remote_ip"],
             "xbotzmq_tcp_service_port" : args["xbotzmq_tcp_service_port"],
@@ -403,6 +413,11 @@ def grasp_builder_and_args(args : dict[str,Any]):
             "simpleposes_url" : args["simpleposes_url"],
             "simpleposes_max_pose_age_sec" : args["simpleposes_max_age"],
             "ignore_camera_fov_mismatch" : args["ignore_camera_fov_mismatch"],
+            # With --mjctl-url the episodes start without prompts, with the robot's base and the object placed through
+            # xbot2_mujoco's remote control. world_flat_ground.xml (launch_kyon_grasp_mujoco.sh) has its floor at
+            # z=-1, the env's world at z=0.
+            "mjctl_url" : args["mjctl_url"],
+            "xbot_sim_world_origin_xyz" : (0.0, 0.0, -1.0),
         })
     return centgrasp_singleenv_builder, env_builder_args, step_length_sec
 
@@ -640,6 +655,8 @@ def play(seed, folderName, run_id, args,
                 obj2hand_dist = info.get("obj2hand_dist", None)
                 if isinstance(obj2goal_dist, th.Tensor): obj2goal_dist = obj2goal_dist.flatten()[0].item()
                 if isinstance(obj2hand_dist, th.Tensor): obj2hand_dist = obj2hand_dist.flatten()[0].item()
+                located_obj_err = info.get("located_obj_err", None)
+                if isinstance(located_obj_err, th.Tensor): located_obj_err = located_obj_err.flatten()[0].item()
                 step_count += 1
 
                 done = terminated or truncated
@@ -665,7 +682,8 @@ def play(seed, folderName, run_id, args,
                            f" tstep={t1_step-t0_step:1.4f} \t"
                            f" goal_xyz=[{goal_obj_pose[0]:.3f}, {goal_obj_pose[1]:.3f}, {goal_obj_pose[2]:.3f}] \t"
                            f" obj2goal_dist={obj2goal_dist:{'.2f' if isinstance(obj2goal_dist, (int, float)) else ''}} \t"
-                           f" obj2hand_dist={obj2hand_dist:{'.2f' if isinstance(obj2hand_dist, (int, float)) else ''}}")
+                           f" obj2hand_dist={obj2hand_dist:{'.2f' if isinstance(obj2hand_dist, (int, float)) else ''}}"
+                           + (f" \t located_obj_err={located_obj_err:.3f}" if located_obj_err is not None else ""))
             if step_count>0:
                 rewards.append(th.as_tensor(ep_reward,device="cpu").sum().item())
                 durations.append(th.as_tensor(step_count,device="cpu").item())
@@ -726,10 +744,12 @@ if __name__ == "__main__":
     ap.add_argument("--camzmq-max-frame-age", default=0.25, type=float, help="If in xbot-zmq mode, refuse camera frames older than this many seconds")
     ap.add_argument("--simpleposes-url", default=None, type=str, help="If in xbot-zmq mode, the endpoint of the simpleposes publisher of the object pose, relative to the robot's main body (e.g. xbot2_mujoco's --pose-link cube pelvis), e.g. tcp://<sim-host>:5800")
     ap.add_argument("--simpleposes-max-age", default=0.25, type=float, help="If in xbot-zmq mode, refuse link poses older than this many seconds")
+    ap.add_argument("--mjctl-url", default=None, type=str, help="If in xbot-zmq mode with the robot simulated by xbot2_mujoco, the endpoint of its remote control (its --remote-control-endpoint, e.g. tcp://127.0.0.1:5555): each episode then places the robot's base and the object as in simulation, without prompts")
     ap.add_argument("--ignore-camera-fov-mismatch", default=False, action='store_true', help="If in xbot-zmq mode, only warn when the camera's field of view differs from the simulated one")
     ap.add_argument("--gamepad-addr", default="tcp://localhost:5666", type=str, help="joyzmq gamepad publisher address to connect to for interactive goal control")
     ap.add_argument("--no-obs-cam", default=False, action='store_true', help="Do not use observation camera")
     ap.add_argument("--obs-object-position-only", default=False, action='store_true', help="Without the observation camera, observe the object position without its orientation, as a policy trained with observe_object_position")
+    ap.add_argument("--object-position-from-red-cube", default=False, action='store_true', help="In xbot-zmq mode with --obs-object-position-only, observe the object position as red_cube_locator finds it in the camzmq camera's color and depth, keeping the last one found while the cube is not seen. With --simpleposes-url, its distance from the published pose is printed as located_obj_err (-1 when not found)")
     ap.add_argument("--no-gray-cam",default=False, action='store_true', help="Observe only the depth image, without the grayscale one, as a policy trained with use_gray_cam=False")
 
     ap.set_defaults(feature=True)

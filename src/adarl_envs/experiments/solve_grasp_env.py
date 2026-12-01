@@ -73,7 +73,11 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_joint_power_weight" :           0.0,
         "reward_joint_actacc_weight" :          0.0,
         "reward_joint_actdiff_weight" :         0.1,
-        "reward_joint_torque_weight" :          0.001, 
+        "reward_joint_torque_weight" :          0.001,
+        # The controlled (left) arm's torque counts double the legs' and the gripper's
+        "reward_joint_torque_joint_weights" :   {"default": 1.0,
+                                                 **{("kyon", f"{jn}1") : 2.0 for jn in ["shoulder_yaw_", "shoulder_pitch_", "elbow_pitch_",
+                                                                                        "wrist_pitch_", "wrist_yaw_"]}},
         "reward_joint_position_limit_weight" :  0.0,
         "reward_joint_position_weight" :        4.0,
         "reward_object_pose_weight" :           2.0,
@@ -85,6 +89,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_manipulator_ground_contact_weight" : 1.0, # penalty while a manipulator link touches the ground
         "reward_feet_ground_contact_weight" :   1.0, # the fraction of the feet touching the ground
         "reward_knee_ground_contact_weight" :   1.0, # penalty while a knee touches the ground
+        "reward_self_collision_weight" :        1.0, # penalty while the robot touches itself
         "reward_object_lift_weight" :           0.25, # the object's center raised from rest, maxed at reward_object_lift_height
         "reward_object_lift_height" :           0.02,
         "reward_joint_stand_position_weight" :  1.0, # only in the blind episodes
@@ -238,6 +243,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
             "dagana_teeth" : dagana_teeth
         },
         "mjx_warp_nccdmax" : 20,
+        "mjx_warp_njmax" : 600, # 150 overflowed with the table, and self collisions add more
+        "mjx_warp_nconmax" : 60,
         "observe_camera" : obs_cam,
         "observe_impulses" : False,
         "observe_randomizations" : False,
@@ -267,7 +274,9 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         # (privileged.camera_unaltered); base.camera stays randomized.
         "privileged_unaltered_camera" : decode_unaltered_camera,
         "safety_cooldown_halflife_sec" : 1.0,
-        "gripper_ground_collision"  : True
+        "gripper_ground_collision"  : True,
+        "spawn_table" : False, # the object lies on the ground
+        "table_height" : ("uniform", (0.0, 0.0)), # the height of the surface the object rests on: the ground
     }
     video_eval_env_builder_args = copy.deepcopy(env_builder_args)
     video_eval_env_builder_args["enable_rendering"] = True

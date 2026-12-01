@@ -7,7 +7,7 @@ script_dir=$(dirname $(realpath $0))
 python=${ADARL_PYTHON:-/home/host/adarl_ws/virtualenv/jazzy313d/bin/python3}
 xacro_compile="env -u PYTHONPATH $python -m pydescriptions.xacro_compile --root $script_dir/../descriptions"
 ros2 launch ./src/adarl_envs/src/adarl_envs/ros/all_kyon_mujoco_grasp.launch \
- camera_front_down:=true arms:=true \
+ camera_front_down:=true arms:=true enable_mjctl:=true \
  world:=$script_dir/world_flat_ground.xml \
  urdf_xacro_cmd:="$xacro_compile -p zed_description pydescriptions://kyon_urdf/urdf/kyon_robot.urdf.xacro" \
  urdf_extra_args:="dagana_model:=boxy_slim parallel_dagana:=false dagana_teeth:=true" \

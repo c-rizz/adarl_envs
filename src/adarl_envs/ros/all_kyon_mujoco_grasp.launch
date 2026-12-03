@@ -80,6 +80,12 @@
 
     <set_parameter name="use_sim_time" value="false"/>
 
+    <!-- The RGB-D cameras are published with simple_robot_streams by the simulator's rendering thread, and not on ROS:
+         metadata on port 5700, the ZED (zed_front_down, published as zed) on 5701.
+         TEMPORARY: the ZED is published at the policy's render resolution, 102x64, instead of the full 384x240. A
+         policy that observes the camera takes it as it is; the red cube locator (grasp_play.py's
+         object-position-from-red-cube option) gets far fewer pixels on the cube at this size. Remove the
+         srs-camera-size flag for the locator. -->
     <executable name="xbot2_mujoco" output="screen" cmd="$(find-pkg-prefix kyon_mujoco)/lib/kyon_mujoco/launch_simulator.bash \
         --name kyon 
         --urdf-cmd $(var urdf_command) 
@@ -89,12 +95,12 @@
         --detect-spawn-locations 
         --dump-model ./MUJOCO_MODEL.txt
         --pose-link cube pelvis
+        --srs-cameras=tcp://*:5700 --srs-camera-size=102x64 --srs-camera-name=zed_front_down=zed --disable-rgbd-ros
         $(var extra_xml_flag) $(var mjctl_flag) $(var terrain_scan_body_flag) $(var headless_flag) $(var web_viewer_flag) $(var web_port_flag) $(var target_rtf_flag) $(var odometry_flag)" >
         <env name="PYTHONUNBUFFERED" value="1" />
     </executable>
 
     <executable cmd="sleep 5 &amp;&amp; exec xbot2-core -C $(dirname)/xbotcore_kyon_ros2.yaml --hw mj" shell="true" output="screen"/>
-    <executable cmd="sleep 5 &amp;&amp; exec $(dirname)/launch_kyon_grasp_camzmq_mujoco.sh"                     shell="true" output="screen"/>
 
 
 </launch>

@@ -29,12 +29,17 @@ if [ "$(docker inspect -f '{{.State.Running}}' $container)" != true ]; then
 fi
 tty_flags=-i
 [ -t 0 ] && [ -t 1 ] && tty_flags=-it
-# The whole simulation (simulator, xbot2, camera publisher) runs on the CPUs in SIM_CPUS (taskset list, default the last
-# four cores, 12-15), to keep it away from what else runs on the machine; SIM_CPUS= (empty) leaves it unpinned.
-sim_cpus=${SIM_CPUS-12-15}
+# The whole simulation (simulator, xbot2, camera publisher) runs on the CPUs in SIM_CPUS (taskset list, e.g. 12-15 to
+# keep it away from what else runs on the machine); by default, empty, it is not pinned.
+sim_cpus=${SIM_CPUS-}
+# The simulator's unix sockets (/tmp/mj_simulator_server.sock*) that a previous simulation left in the container are
+# removed before launching, as xbot2-core fails to bind one that exists; with a simulation still running in the
+# container (an xbot2-core process) it does not launch.
 # Without a display (e.g. over ssh, with web_viewer:=true or headless:=true) the simulated cameras need MUJOCO_GL=egl
 exec docker exec $tty_flags -w $ws_container -e DISPLAY=$DISPLAY ${MUJOCO_GL:+-e MUJOCO_GL=$MUJOCO_GL} -e SIM_CPUS=$sim_cpus $container bash -c \
     '. src/adarl_envs/setup_ros2xbot_sim.sh; . virtualenv/xbot2_mujoco/bin/activate
+     if pgrep -x xbot2-core > /dev/null; then echo "A simulation is already running in the container" >&2; exit 1; fi
+     rm -f /tmp/mj_simulator_server.sock /tmp/mj_simulator_server.sock.client.*
      [ -n "$SIM_CPUS" ] && { taskset -c -p "$SIM_CPUS" $$ > /dev/null || exit 1; }
      "$(dirname "$0")"/set_sim_rt_priorities.sh & exec "$0" "$@"' \
     $script_dir_container/$launcher "$@"

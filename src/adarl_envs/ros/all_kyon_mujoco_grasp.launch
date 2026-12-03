@@ -35,6 +35,9 @@
     <arg name="enable_mjctl" default="false"/>
     <arg name="enable_heightscan" default="false"/>
     <arg name="headless" default="false"/>
+    <!-- The ROS odometry (/<body>/odom) of the simulation's root bodies, published at every step; off by default, as
+         nothing in the grasp setup uses it -->
+    <arg name="odometry" default="false"/>
     <!-- MuJoCo Studio web viewer instead of the native window, served on web_port of all interfaces without
          authentication: reach it through an ssh tunnel (ssh -L 8080:localhost:8080 HOST) -->
     <arg name="web_viewer" default="false"/>
@@ -65,6 +68,9 @@
     <let name="web_port_flag" value="--web-port=$(var web_port)" if="$(var web_viewer)"/>
     <let name="web_port_flag" value="" unless="$(var web_viewer)"/>
 
+    <let name="odometry_flag" value="" if="$(var odometry)"/>
+    <let name="odometry_flag" value="--disable-odometry" unless="$(var odometry)"/>
+
     <let name="target_rtf_flag" value="--target-rtf=$(var target_rtf)" if="$(eval '&quot;$(var target_rtf)&quot; != &quot;&quot;')"/>
     <let name="target_rtf_flag" value="" unless="$(eval '&quot;$(var target_rtf)&quot; != &quot;&quot;')"/>
 
@@ -83,7 +89,7 @@
         --detect-spawn-locations 
         --dump-model ./MUJOCO_MODEL.txt
         --pose-link cube pelvis
-        $(var extra_xml_flag) $(var mjctl_flag) $(var terrain_scan_body_flag) $(var headless_flag) $(var web_viewer_flag) $(var web_port_flag) $(var target_rtf_flag)" >
+        $(var extra_xml_flag) $(var mjctl_flag) $(var terrain_scan_body_flag) $(var headless_flag) $(var web_viewer_flag) $(var web_port_flag) $(var target_rtf_flag) $(var odometry_flag)" >
         <env name="PYTHONUNBUFFERED" value="1" />
     </executable>
 

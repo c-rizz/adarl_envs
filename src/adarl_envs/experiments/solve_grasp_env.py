@@ -265,7 +265,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         # The camera captures at this rate and its frames arrive late, as the real camera's do: each episode
         # draws a mean latency, each frame its own latency around it. The unaltered images show the same frame.
         "obs_camera_fps" : 60.0,
-        "obs_camera_latency_mean_sec" : ("uniform", (0.020, 0.050)),
+        "obs_camera_latency_mean_sec" : ("uniform", (0.01, 0.15)),
         "obs_camera_latency_std_sec" : 0.005,
         # With stereo_degradation_ratio > 0, also put the undegraded depth in the privileged observation
         # (privileged.depth_unaltered); base.depth stays degraded in the degraded episodes.

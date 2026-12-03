@@ -48,12 +48,13 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
     degree2rad = math.pi/180
     eval_freq = 10
-    r = 0.0 # randomization strength
+    r = 1.0 # randomization strength
     n = 1.0 # noise strength
     p = 1.0 # penalties strength
     t = 1.5 # tracking strength
     eps = 0 #1e-6 # For disabled things (but no zero, so I can still see how they would behave)
     heightmap_obs = ["privileged.heightmap"] if args["heightmap"] else []
+    actor_heightmap_obs = [] if args["blind"] else heightmap_obs
     env_builder_args = {
         "action_smoothing_halflife_sec" : 0.0,
         # Longer along the body: 14cm cells, reaching past the feet on all sides
@@ -72,7 +73,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "extrinsics_only_privileged" : False,
         "fail_on_safety" : False,
         "frame_stack_length" : 3,
-        "goal_err_smoothing_halflife_sec" : 0.05,
+        "goal_err_smoothing_halflife_sec" : 0.0, # no smoothing
         "goal_height_minmax" : {"kyon" : [kyon_height,kyon_height],
                                 "kyon_humanoid" : [humanoid_height,humanoid_height], # standing upright on the rear legs
                                 "go1" : [0.30,0.30],
@@ -111,7 +112,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "noise_action_mustd" : (0.0,   0.0),
         "observe_actor_safety_state" : True,
         "observe_full_robot_state" : False,
-        "observe_randomizations" : True,
+        "observe_randomizations" : False,
+        "privileged_pos_ref_err" : True, # privileged.vec then covers base.vec, the critic only takes the privileged one
         "observe_impulses" : True,
         "offset_envs_ep_starts" : algo=="ppo",
         "pitchnroll_reward_settle_point" : 15*degree2rad, # ~zero reward after this angle
@@ -121,7 +123,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "quiet" : False,
         "randomization_recycle_init_pose" : True,
         "randomized_initial_joint_pose_range" : 0.3,
-        "randomized_homing_body_position_minmax_xyz" : ((-50, -18,spawn_clearance_z),(102, 18,spawn_clearance_z)) , #((-6, -18, 0.48), (102, 18, 0.50)), # per-env spawn: x,y over the pyramid field, z is clearance above the local ground. The pyramids start at x=-11: x<-11.5 is plain floor, 1/4 of the box
+        "randomized_homing_body_position_minmax_xyz" : ((-27, -18,spawn_clearance_z),(35, 18,spawn_clearance_z)) , #((-50, -18,sc),(102, 18,sc)) covers all levels. # per-env spawn: x,y over the pyramid field, z is clearance above the local ground. Levels along x: 0 [-11,11] 4cm risers, 1 [13,35] 8cm, 2 [37,59] 12cm, 3 [61,83] 16cm, 4 [85,107] 20cm. Only levels 0-1 here; x<-11 is plain floor, 1/4 of the box
         "randomized_com_xyz_diff_distribution" : ("normal",([0.,0.,0.],[0.10*r,0.02*r,0.02*r])),
         "randomized_dof_armature_ratios" :       ("uniform", [1-0.1*r,1+0.1*r]),
         "randomized_dof_damping_ratios":         ("uniform", [1-0.1*r,1+0.1*r]),
@@ -402,8 +404,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                                                 "eval_configuration" : eval_configurations},
                                                     target_entropy_factor = -0.5,
                                                     actor_log_std_init = -2.0,
-                                                    actor_observation_filter=["base.vec"],#,"base.last_action_raw"],
-                                                    critic_observation_filter=["base.vec","privileged.vec","base.reward_weights"]+heightmap_obs,
+                                                    actor_observation_filter=["base.vec"]+actor_heightmap_obs,#,"base.last_action_raw"],
+                                                    critic_observation_filter=["privileged.vec"]+heightmap_obs,
                                                     target_entropy_factor_annealing=None,
                                                     action_reference_obs_key=None, #"base.last_action_raw",
                                                     actor_weight_decay=1e-5,
@@ -457,8 +459,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                                                 "eval_configuration" : eval_configurations},
                                                     target_entropy_factor = -0.5,
                                                     actor_log_std_init = -3.0,
-                                                    actor_observation_filter=["base.vec"],
-                                                    critic_observation_filter=["base.vec","privileged.vec"]+heightmap_obs
+                                                    actor_observation_filter=["base.vec"]+actor_heightmap_obs,
+                                                    critic_observation_filter=["privileged.vec"]+heightmap_obs
                                                     ),
                     checkpoint_freq=5,
                     collector_device=env_device,
@@ -497,8 +499,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                         gae_lambda=0.95,
                                                         max_grad_norm=1.0,
                                                         init_actor_logstd=-1.0,
-                                                        actor_observation_filter=["base.vec"], #, "base.reward_weights"],
-                                                        critic_observation_filter=["privileged.vec", "base.reward_weights"]+heightmap_obs,
+                                                        actor_observation_filter=["base.vec"]+actor_heightmap_obs, #, "base.reward_weights"],
+                                                        critic_observation_filter=["privileged.vec"]+heightmap_obs,
                                                         reference_init_args = {   "env_builder_args" : env_builder_args},
                                                         ),
                     max_episode_duration=max_steps_per_episode,
@@ -531,7 +533,8 @@ if __name__ == "__main__":
     ap.add_argument("--arms", default=False, action='store_true', help="Enable arms")
     ap.add_argument("--feet", default=False, action='store_true', help="Stand on the flat feet instead of the contact-sphere legs")
     ap.add_argument("--position_delta", default=False, action='store_true', help="Actions are joint position deltas from the last reference, as in solve_grasp_env")
-    ap.add_argument("--heightmap", default=False, action='store_true', help="Give the critic a map of the terrain around the robot")
+    ap.add_argument("--heightmap", default=False, action='store_true', help="Give the actor and critic a map of the terrain around the robot")
+    ap.add_argument("--blind", default=False, action='store_true', help="With --heightmap, give the map to the critic only")
     ap.add_argument("--no-wandb", default=False, action='store_true', help="Disable Weight&Biases")
 
     ap.set_defaults(feature=True)

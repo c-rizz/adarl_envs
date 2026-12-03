@@ -165,6 +165,10 @@ class RobotVecEnvInitArgs():
     time normalized to [0,1] within that step. All zero when no impulse overlapped the step, so the
     window is empty. Only meaningful with impulse_probability_per_sec > 0. With merge_privileged the
     privileged observation is the actor's, so this also hands the impulses to the actor."""
+    privileged_pos_ref_err : bool = False
+    """Whether the privileged observation includes the position reference errors, without noise and with
+    posref_err_history_length steps, as the base one has them. With this the privileged observation
+    covers everything in the base one, so a critic can do without the base observation."""
     offset_envs_ep_starts : bool = False
     posref_safety_delta_check_dt : float | None = None
     """Time window over which the posref safety check measures the posref velocity, as xbot2's
@@ -1488,6 +1492,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
 
         # :::::::::::::::::::::::::::::::::::::::: STATE AGGREGATION ::::::::::::::::::::::::::::::::::::::::
 
+        privileged_pos_ref_err = [self.STATE_POS_REF_ERR] if self._configuration.init_args.privileged_pos_ref_err else []
         if not self._configuration.init_args.merge_privileged:
             obs_definitions={
                     "base" : DictStateHelper.SimpleDictObsDef(
@@ -1524,6 +1529,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
                                     self.STATE_INTERNAL,
                                     self.STATE_EXTRINSIC,
                                     self.STATE_ACT_RAW_HIST,
+                                    *privileged_pos_ref_err,
                                     self.STATE_ACT_PREPROC,
                                     self.STATE_HELD_JOINTS,
                                     self.STATE_RANDOMIZATIONS, # empty unless observe_randomizations
@@ -1535,6 +1541,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
                                     self.STATE_EXTRINSIC,
                                     self.STATE_INTERNAL,
                                     self.STATE_ACT_RAW_HIST,
+                                    *privileged_pos_ref_err,
                                     self.STATE_ACT_PREPROC,
                                     self.STATE_HELD_JOINTS,
                                     self.STATE_RANDOMIZATIONS,

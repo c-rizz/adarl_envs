@@ -785,6 +785,9 @@ class GraspVecEnv(RobotVecEnv):
             self._object_in_view = self._thzeros((num_envs,))
             self._located_object_err = -self._thones((num_envs,))
             self._red_cube_camera = None # the head camera's intrinsics and body-relative pose, taken at the first frame
+        # Env time since the capture of the camera frame last used (the observed one, or the one the red cube was
+        # located in), -1 before any: reported in the info as cam_frame_age
+        self._camera_frame_age = -self._thones((num_envs,))
         if robot_init_args.enable_link_collisions is None:
             robot_init_args.enable_link_collisions = []
         cube_colliding_links = ([self._grasping_conf.table_link] if grasp_init_args.spawn_table
@@ -1746,6 +1749,7 @@ class GraspVecEnv(RobotVecEnv):
             renderings = self._adapter.get_camera_images([self._observation_camera],
                                                          rgb = gray_enabled,
                                                          depth = depth_enabled or self._grasping_conf.grasping_init_args.object_position_needs_view)
+            self._update_camera_frame_age(renderings.times[:, 0])
             want_unaltered_gray = self._grasping_conf.grasping_init_args.privileged_unaltered_camera
             want_unaltered_depth = self._grasping_conf.privileged_unaltered_depth
             unaltered_renderings = renderings
@@ -1838,6 +1842,11 @@ class GraspVecEnv(RobotVecEnv):
                                 object_view_pixels = object_view_pixels,
                                 located_object_pos = located_object_pos)
 
+    def _update_camera_frame_age(self, frame_times : th.Tensor) -> None:
+        """Set cam_frame_age from the sim times of the frames just fetched, shape (vec,): the env time elapsed since
+        their capture."""
+        self._camera_frame_age = (self._adapter.getEnvTimeFromStartup() - frame_times).to(self._camera_frame_age)
+
     def _locate_red_cube(self) -> tuple[th.Tensor, th.Tensor]:
         """Position of the red cube relative to the main body, as red_cube_locator finds it in the head camera's latest
         RGB-D frame, shape (1, 3), and the number of pixels it was found from, shape (1,). Both are zero when it is not
@@ -1855,6 +1864,8 @@ class GraspVecEnv(RobotVecEnv):
                        f"{info.intrinsics}), at {cam_pose.round(4).tolist()} from {self._configuration.main_body_link[1]}")
         intrinsics, cam_pose = self._red_cube_camera
         renderings = self._adapter.get_camera_images([self._head_camera_name], rgb=True, depth=True)
+        if not self._grasping_conf.grasping_init_args.observe_camera:
+            self._update_camera_frame_age(renderings.times[:, 0])
         rgb = renderings.rgb[0][0].cpu().numpy()
         depth_m = renderings.depth[0][0, :, :, 0].cpu().numpy()
         cube_size = self._cube_base_size*float(self._object_scales_xyz()[0].mean())
@@ -2398,6 +2409,10 @@ class GraspVecEnv(RobotVecEnv):
         if self._grasping_conf.grasping_init_args.object_position_from_red_cube and self._object_pose_from_adapter:
             # Distance of the located position from the one the adapter reports, -1 when the cube was not found
             i["located_obj_err"] = self._located_object_err
+        if (self._grasping_conf.grasping_init_args.observe_camera
+                or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
+            # Env time since the capture of the camera frame last used, -1 before any
+            i["cam_frame_age"] = self._camera_frame_age
 
         sub_rews = {}
         self.compute_rewards(state, sub_rews)

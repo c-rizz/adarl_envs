@@ -15,8 +15,12 @@ import numpy as np
 import gymnasium as gym
 
 import os
+import sys
+from pathlib import Path
 import torch as th
 import adarl.utils.session
+import adarl_envs
+from adarl_envs.paths import descriptions_dir
 import adarl.utils.dbg.dbg_img as dbg_img
 from adarl.utils.keyboard_listener import KeyboardListener
 from adarl.utils.tensor_trees import map_tensor_tree, TensorTree
@@ -143,6 +147,32 @@ def find_recorder_wrapper(env) -> EnvRunnerRecorderWrapper | None:
 
 
 
+def xbot_mujoco_kyon_grasp_scene() -> dict[str,Any]:
+    """The env args of the 'xbot-mujoco' mode: the scene launch_kyon_grasp_mujoco.sh simulates, with the robot, its
+    MuJoCo configuration, the world and the cube built from the same sources and with the same arguments as there and
+    in all_kyon_mujoco_grasp.launch."""
+    package_dir = Path(adarl_envs.__file__).parent
+    xacro_compile = f"env -u PYTHONPATH {sys.executable} -m pydescriptions.xacro_compile --root {descriptions_dir()}"
+    xacro_args = ("floating_joint:=true upper_body:=true legs:=true sensors:=false payload:=false varta:=true dagana:=false "
+                  "feet:=false wheels:=false steering_wheels:=false ft_sensors:=true velodyne:=false "
+                  "camera_front_up:=false camera_front_down:=true")
+    return {
+        "xbot_mujoco_urdf_cmd" : (f"{xacro_compile} -p zed_description pydescriptions://kyon_urdf/urdf/kyon_robot.urdf.xacro "
+                                  f"{xacro_args} add_collision:=true collision_mesh_subfolder:=collision "
+                                  f"dagana_model:=boxy_slim parallel_dagana:=false dagana_teeth:=true"),
+        "xbot_mujoco_xml_merges" : [("cmd",  f"{xacro_compile} pydescriptions://kyon_mujoco/mjcf/kyon_mujoco.xml.xacro {xacro_args}"),
+                                    ("path", str(package_dir/"ros"/"world_flat_ground.xml")),
+                                    ("cmd",  f"{xacro_compile} {package_dir/'models'/'cube.mjcf.xacro'} 'xyz:=0.8 0.0 0.0'")],
+        # The ZED the launch publishes as the camzmq camera
+        "xbot_mujoco_camera_names" : {"head_camera" : "zed_front_down"},
+        # The training's timestep (grasp_builder's mjx sim_dt), which divides the step length, instead of the 1ms of
+        # kyon_mujoco, the period of xbot2-core's loop, which is not run here
+        "xbot_mujoco_timestep" : 1/1024,
+        # world_flat_ground.xml has its floor at z=-1, the env's world at z=0
+        "xbot_sim_world_origin_xyz" : (0.0, 0.0, -1.0),
+    }
+
+
 def grasp_builder_and_args(args : dict[str,Any]):
     # Must be the step length the policy was trained with (solve_grasp_env.py): it sets the control
     # rate, and the time the frame stack spans.
@@ -153,6 +183,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
     kyon_gripper_type = "revolute" # "revolute"/"parallel", see gripper_type in get_kyon_args
     mode = args["mode"].lower()
     realworld = mode == "xbot-zmq"
+    xbot_mujoco = mode == "xbot-mujoco"
 
     if mode == "pybullet":
         env_device = th.device("cpu", 0)
@@ -162,6 +193,8 @@ def grasp_builder_and_args(args : dict[str,Any]):
         env_device = th.device("cuda", 0)
     elif mode == "xbot-zmq":
         env_device = th.device("cpu") # as the ZmqXbotAdapter's tensors: torch.compile tells "cpu" and "cpu:0" apart
+    elif mode == "xbot-mujoco":
+        env_device = th.device("cpu") # as the XbotMujocoAdapter's tensors
     else:
         raise RuntimeError(f"Unknown mode '{mode}'")
 
@@ -240,7 +273,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "held_joints_damping" : {"default" : 50.0}
                                 | ({("kyon", f"dagana_{i}_clamp_joint") : 3.0 for i in (1,2)}
                                    if args["robot"]=="kyon" and kyon_gripper_type != "parallel" else {}),
-        "held_joints_stiffness" : 50.0,
+        "held_joints_stiffness" : 500.0,
         "history_length_action_smoothed" : 0,
         "history_length_action_raw" : 1,
         "impulse_duration_minmax" : [0.01, 2.5],
@@ -383,7 +416,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "randomized_object_color" : ("uniform", [0.2*r,1.0*r]),
         "randomized_object_mass_ratios" : ("uniform", [0.5*r,2.0*r]),
         "randomized_reference_filter_distribution" : ("uniform", (20.0, 50.0)),
-        "record_video" : not realworld,
+        "record_video" : not realworld and not xbot_mujoco, # neither has the env's ui camera
         "render_shadows" : False,
         "show_gui" : args["gui"],
         "ui_camera_resolution_hw" : pixel_resolution,
@@ -419,6 +452,8 @@ def grasp_builder_and_args(args : dict[str,Any]):
             "mjctl_url" : args["mjctl_url"],
             "xbot_sim_world_origin_xyz" : (0.0, 0.0, -1.0),
         })
+    if xbot_mujoco:
+        env_builder_args.update(xbot_mujoco_kyon_grasp_scene())
     return centgrasp_singleenv_builder, env_builder_args, step_length_sec
 
 
@@ -657,6 +692,9 @@ def play(seed, folderName, run_id, args,
                 if isinstance(obj2hand_dist, th.Tensor): obj2hand_dist = obj2hand_dist.flatten()[0].item()
                 located_obj_err = info.get("located_obj_err", None)
                 if isinstance(located_obj_err, th.Tensor): located_obj_err = located_obj_err.flatten()[0].item()
+                # env time since the capture of the camera frame last used, -1 before any (only with a camera)
+                cam_frame_age = info.get("cam_frame_age", None)
+                if isinstance(cam_frame_age, th.Tensor): cam_frame_age = cam_frame_age.flatten()[0].item()
                 step_count += 1
 
                 done = terminated or truncated
@@ -683,7 +721,8 @@ def play(seed, folderName, run_id, args,
                            f" goal_xyz=[{goal_obj_pose[0]:.3f}, {goal_obj_pose[1]:.3f}, {goal_obj_pose[2]:.3f}] \t"
                            f" obj2goal_dist={obj2goal_dist:{'.2f' if isinstance(obj2goal_dist, (int, float)) else ''}} \t"
                            f" obj2hand_dist={obj2hand_dist:{'.2f' if isinstance(obj2hand_dist, (int, float)) else ''}}"
-                           + (f" \t located_obj_err={located_obj_err:.3f}" if located_obj_err is not None else ""))
+                           + (f" \t located_obj_err={located_obj_err:.3f}" if located_obj_err is not None else "")
+                           + (f" \t cam_frame_age={cam_frame_age*1000:.1f}ms" if cam_frame_age is not None else ""))
             if step_count>0:
                 rewards.append(th.as_tensor(ep_reward,device="cpu").sum().item())
                 durations.append(th.as_tensor(step_count,device="cpu").item())
@@ -723,7 +762,7 @@ if __name__ == "__main__":
     ap.add_argument("--seedsOffset", default=0, type=int, help="Offset the used seeds by this amount")
     ap.add_argument("--comment", required = True, type=str, help="Comment explaining what this run is about")
     ap.add_argument("--model", required = False, default=None, type=str, help="Model to load")
-    ap.add_argument("--mode", default="mjx", type=str, help="Adapter to use ('mjx'/'mujoco'/'pybullet'/'xbot-zmq')")
+    ap.add_argument("--mode", default="mjx", type=str, help="Adapter to use ('mjx'/'mujoco'/'pybullet'/'xbot-zmq'/'xbot-mujoco': xbot2_mujoco's simulation of launch_kyon_grasp_mujoco.sh's scene, in this process, without xbot2-core)")
     ap.add_argument("--robot", default="kyon", type=str, help="Robot to be used ('kyon'/'centauro'/'franka')")
     ap.add_argument("--rt-factor", default=1.0, type=float, help="Tentative realtime factor")
     ap.add_argument("--evaluate", default=None, type=int, help="Evaluate the policy with this number of episodes")

@@ -131,7 +131,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "held_joints_damping" : {"default" : 50.0}
                                 | ({("kyon", f"dagana_{i}_clamp_joint") : 3.0 for i in (1,2)}
                                    if args["robot"]=="kyon" and kyon_gripper_type != "parallel" else {}),
-        "held_joints_stiffness" : 50.0,
+        "held_joints_stiffness" : 500.0,
         "history_length_action_smoothed" : 0,
         "history_length_action_raw" : 1,
         "impulse_duration_minmax" : [0.01, 2.5],
@@ -139,8 +139,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "impulse_probability_per_sec" : 0.0,
         "init_on_reset_ratio" : 0.7,
         "randomized_homing_body_position_minmax_xyz" : None, # keep the base at its homing spot
-        "randomized_initial_joint_pose_range" : {"default" : 0.05, 
-                                                    **{("kyon",jn) : 0.9 for jn in ["shoulder_yaw_", "shoulder_pitch_", "elbow_pitch_", "wrist_pitch_", "wrist_yaw_"]}},
+        "randomized_initial_joint_pose_range" : {"default" : 0.2,
+                                                    **{("kyon",f"{jn}1") : 0.2 for jn in ["shoulder_yaw_", "shoulder_pitch_", "elbow_pitch_", "wrist_pitch_", "wrist_yaw_"]}},
         "just_health_reward" : False,
         "log_info_stats" : True,
         "longterm_states_decimation_time" : 0.0, # Averaging of the joint pose for the position reward
@@ -276,6 +276,8 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "safety_cooldown_halflife_sec" : 1.0,
         "gripper_ground_collision"  : True,
         "spawn_table" : False, # the object lies on the ground
+        "object_spawn_area_minmax_xy" : ((0.35, -0.30), (0.80, 0.30)), # where the object spawns
+        "goal_area_minmax_xy" : ((0.45, -0.15), (0.65, 0.15)), # where the object's goal is sampled
         "table_height" : ("uniform", (0.0, 0.0)), # the height of the surface the object rests on: the ground
     }
     video_eval_env_builder_args = copy.deepcopy(env_builder_args)

@@ -23,7 +23,7 @@ import numpy as np
 import torch as th
 import math
 import quaternion
-from adarl_envs.env.RobotVecEnv import RobotVecEnv, JOINT_FILTERS, DistributionDefTh, DistributionDef, RobotVecEnvInitArgs, RobotAdapterData
+from adarl_envs.env.RobotVecEnv import RobotVecEnv, JOINT_FILTERS, DistributionDefTh, DistributionDef, RobotVecEnvInitArgs, RobotAdapterData, is_full_simulation
 from adarl.utils.tensor_trees import map_tensor_tree, space_from_tree
 import adarl.utils.tensor_trees
 import traceback
@@ -224,6 +224,11 @@ class GrapVecEnvInitArgs():
     which episodes are blind, so the critic can tell them apart. Needs observe_camera."""
     spawn_table : bool = True
     """Spawn the table the object lies on. Without it the object lies on the ground, so table_height should be ~0."""
+    object_spawn_area_minmax_xy : tuple[tuple[float, float], tuple[float, float]] = ((0.45, -0.15), (0.65, 0.15))
+    """The area the object spawns in, as ((x_min, y_min), (x_max, y_max)) in meters. Its middle is the placeholder
+    object position (see allow_object_pose_placeholder)."""
+    goal_area_minmax_xy : tuple[tuple[float, float], tuple[float, float]] = ((0.45, -0.15), (0.65, 0.15))
+    """The area the object's goal position is sampled in, as ((x_min, y_min), (x_max, y_max)) in meters."""
     randomized_ground_tint : DistributionDef | None = None
     """Factors the r, g, b of the ground's material are multiplied by, each sampled on its own per episode."""
     randomized_object_color : DistributionDef | None = None
@@ -597,8 +602,7 @@ class GraspVecEnv(RobotVecEnv):
                                                      [   s, 0.0, 0.0,   s],
                                                      [  -s, 0.0, 0.0,   s]])
         self._object_face_up_axis = th.tensor([2, 2, 0, 0, 1, 1], device=th_device, dtype=th.long)
-        manipulation_area_minmax_xy = [[ 0.45,  -0.15],
-                                        [ 0.65,   0.15]]
+        manipulation_area_minmax_xy = [list(xy) for xy in grasp_init_args.object_spawn_area_minmax_xy]
 
         self._obj_pose_placeholder = ((manipulation_area_minmax_xy[0][0]+manipulation_area_minmax_xy[1][0])/2,
                                    (manipulation_area_minmax_xy[0][1]+manipulation_area_minmax_xy[1][1])/2,
@@ -685,7 +689,7 @@ class GraspVecEnv(RobotVecEnv):
                         obs_camera_resolution_hw = (grasp_init_args.obs_camera_resolution, grasp_init_args.obs_camera_resolution),
                         ui_camera_resolution_hw = (480,480),
                         init_obj_area_minmax_xy = self._thtens(manipulation_area_minmax_xy),
-                        goal_obj_area_minmax_xy = self._thtens(manipulation_area_minmax_xy),
+                        goal_obj_area_minmax_xy = self._thtens([list(xy) for xy in grasp_init_args.goal_area_minmax_xy]),
                         table_link = ("table","cube"),
                         use_head_cam_as_ui_camera = False,
                         use_external_head_camera = False,
@@ -822,7 +826,7 @@ class GraspVecEnv(RobotVecEnv):
         object_mass_distr = grasp_init_args.randomized_object_mass_ratios
         object_mass_randomized = object_mass_distr is not None and not distr_is_constant(object_mass_distr)
         # Only a simulation has the object as a body whose mass can be altered
-        alter_object_mass = object_mass_distr is not None and isinstance(adapter, BaseVecSimulationAdapter)
+        alter_object_mass = object_mass_distr is not None and is_full_simulation(adapter)
         if object_mass_randomized and not alter_object_mass:
             raise ValueError(f"randomized_object_mass_ratios needs a simulation adapter, got {type(adapter).__name__}")
         if alter_object_mass:
@@ -841,8 +845,9 @@ class GraspVecEnv(RobotVecEnv):
         object_scale_distr = grasp_init_args.randomized_object_scale_ratios
         self._object_scaled = object_scale_distr is not None
         if self._object_scaled:
-            if not isinstance(adapter, BaseVecSimulationAdapter):
-                raise ValueError(f"randomized_object_scale_ratios needs a simulation adapter, got {type(adapter).__name__}")
+            if not is_full_simulation(adapter):
+                raise ValueError(f"randomized_object_scale_ratios needs a simulation adapter that alters models, got "
+                                 f"{type(adapter).__name__}")
             if len(robot_init_args.randomized_scale_links) > 0:
                 raise ValueError(f"randomized_object_scale_ratios sets the scale randomization, but randomized_scale_links "
                                  f"is already set to {robot_init_args.randomized_scale_links}")
@@ -956,8 +961,8 @@ class GraspVecEnv(RobotVecEnv):
                                               for link in self._grasping_conf.grasping_init_args.manipulator_all_links]
                                              if self._grasping_conf.grasping_init_args.spawn_table else [])
         self._self_collision_col : int | None = None
-        if isinstance(self._adapter, BaseVecSimulationAdapter):
-            feet_ground_collision_pairs = [(foot, self._configuration.init_args.ground_link)
+        if is_full_simulation(self._adapter):
+            feet_ground_collision_pairs =[(foot, self._configuration.init_args.ground_link)
                                            for foot in self._grasping_conf.grasping_init_args.feet_contact_links]
             monitored_pairs = (feet_ground_collision_pairs + gripper_object_collision_pairs
                                + manipulator_ground_collision_pairs + knee_ground_collision_pairs
@@ -1004,8 +1009,8 @@ class GraspVecEnv(RobotVecEnv):
         ggLog.info(f"setting monitored_cameras to {monitored_cameras}")
         self._adapter.set_monitored_cameras(monitored_cameras)
         if self._grasping_conf.grasping_init_args.obs_camera_fps is not None:
-            if not isinstance(self._adapter, BaseVecSimulationAdapter):
-                raise RuntimeError(f"obs_camera_fps needs a simulation adapter, a real camera has a timing of its own. "
+            if not is_full_simulation(self._adapter):
+                raise RuntimeError(f"obs_camera_fps needs a simulation adapter with camera timings, a real camera has a timing of its own. "
                                    f"Got a {type(self._adapter).__name__}")
             latency_std_sec = self._grasping_conf.grasping_init_args.obs_camera_latency_std_sec
             # Each episode draws its mean latency, each frame its own latency around it
@@ -1458,7 +1463,7 @@ class GraspVecEnv(RobotVecEnv):
         self._visual_randomizations : dict[str, GraspVecEnv.VisualRandomization] = {}
         start = 0
         for name, (distribution, axes) in components.items():
-            if distribution is None or distr_is_constant(distribution) or not isinstance(self._adapter, BaseVecSimulationAdapter):
+            if distribution is None or distr_is_constant(distribution) or not is_full_simulation(self._adapter):
                 continue
             if name == "depth_scale" and not args.use_depth_cam:
                 raise ValueError(f"The {name} randomization needs use_depth_cam: there is no depth image to alter.")
@@ -1713,7 +1718,7 @@ class GraspVecEnv(RobotVecEnv):
 
         # Feet-vs-ground contact, used to gate the feet-slip penalty. check_colliding_links returns one column
         # per monitored pair, ordered as feet_contact_links, which must align 1:1 with feet_bottom_links.
-        if isinstance(self._adapter, BaseVecSimulationAdapter):
+        if is_full_simulation(self._adapter):
             collisions = self._adapter.check_colliding_links() # (vec_size, nfeet+ngripperpairs+ngripperpairs+nknees)
             gripper_pairs_end = self._num_feet_collision_pairs+self._num_gripper_collision_pairs
             manipulator_pairs_end = gripper_pairs_end+self._num_gripper_collision_pairs
@@ -2615,7 +2620,7 @@ class GraspVecEnv(RobotVecEnv):
         return th.linalg.norm(obj_position.unsqueeze(1) - closest, dim=-1).amin(dim=1)
 
     def _set_gripper_marker_pose(self, vec_mask : th.Tensor):
-        if isinstance(self._adapter, BaseVecSimulationAdapter) and self._grasping_conf.show_gripper_marker:
+        if is_full_simulation(self._adapter) and self._grasping_conf.show_gripper_marker:
             gripper_pose_body = self._current_state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.GRIPPER_POSE]
             body_pose = self._adapter.getLinksState(self._main_body_mon_link_ids, use_com_pose=False)[:,0,:7]
             body_pos = body_pose[:, :3]
@@ -2629,7 +2634,7 @@ class GraspVecEnv(RobotVecEnv):
                                                 vec_mask=vec_mask)
 
     def _set_goal_cube_marker_pose(self, vec_mask : th.Tensor):
-        if isinstance(self._adapter, BaseVecSimulationAdapter) and self._grasping_conf.show_goal_marker:
+        if is_full_simulation(self._adapter) and self._grasping_conf.show_goal_marker:
             body_pose = self._adapter.getLinksState(self._main_body_mon_link_ids, use_com_pose=False)[:,0,:7]
             goal_pose = self._goal_to_world(self._grasping_episode_config.goal_object_pose, body_pose)
             self._adapter.setLinksStateDirect(  link_names=[self._goal_cube_marker_link],
@@ -2656,8 +2661,9 @@ class GraspVecEnv(RobotVecEnv):
             self._adapter.setLinksStateDirect(link_names=[self._grasping_conf.grasping_init_args.target_object_link],
                                               link_states_pose_vel=obj_state,
                                               vec_mask=vec_mask)
-            # With obs_camera_fps the episode starts from a frame of its initial state, and draws its mean latency
-            self._adapter.reset_camera_frames(vec_mask)
+            if is_full_simulation(self._adapter):
+                # With obs_camera_fps the episode starts from a frame of its initial state, and draws its mean latency
+                self._adapter.reset_camera_frames(vec_mask)
         else:
             raise RuntimeError(f"Cannot run simulation initialization on non-simulated adapter")
 

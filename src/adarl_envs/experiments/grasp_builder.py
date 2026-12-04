@@ -163,6 +163,24 @@ def runner_builder(seed,
                                                              **sim_scene_args),
                                     vec_size = 1,
                                     th_device = th_device)
+    elif mode == "xbot-mujoco":
+        from adarl.adapters.XbotMujocoAdapter import XbotMujocoAdapter
+        # xbot2_mujoco's simulation and actuators, run in this process, of the scene built from the xbot_mujoco_*
+        # sources. The env treats it as the real robot for what it does not simulate (see is_full_simulation).
+        ground_link = ("ground_plane","ground_link") # Should not be used
+        env_builder_args.pop("enable_rendering", None) # the cameras are rendered as xbot2_mujoco renders them
+        adapter = XbotMujocoAdapter(urdf_cmd = env_builder_args["xbot_mujoco_urdf_cmd"],
+                                    xml_merges = env_builder_args["xbot_mujoco_xml_merges"],
+                                    robot_name = robot_name,
+                                    vec_size = num_envs,
+                                    step_length_sec = stepLength_sec,
+                                    output_th_device = th_device,
+                                    log_folder = run_folder,
+                                    sim_world_origin_xyz = env_builder_args.get("xbot_sim_world_origin_xyz", (0.0, 0.0, 0.0)),
+                                    camera_names = env_builder_args.get("xbot_mujoco_camera_names"),
+                                    timestep = env_builder_args.get("xbot_mujoco_timestep"),
+                                    reference_filter_cutoff_frequency = 20.0 if env_builder_args.get("enable_reference_filter", True) else 0.0,
+                                    viewer = "native" if show_gui else "none")
     elif mode == "mujoco":
         from adarl.adapters.MujocoJointImpedanceAdapter import MujocoJointImpedanceAdapter
         # num_envs environments, simulated on up to one CPU thread each (mujoco.batch)
@@ -217,6 +235,8 @@ def runner_builder(seed,
     time.sleep(1)
 
     homing_body_pose_xyz_xyzw = env_builder_args.pop("homing_body_pose_xyz_xyzw")
+    # Runs saved before the spawn and goal areas were separate have a single object_area_minmax_xy, used for both
+    object_area_minmax_xy = env_builder_args.pop("object_area_minmax_xy", ((0.45, -0.15), (0.65, 0.15)))
 
     lrenv = GraspVecEnv(grasp_init_args = GrapVecEnvInitArgs(
                                                 robot_init_args = RobotVecEnvInitArgs(
@@ -398,6 +418,8 @@ def runner_builder(seed,
                                                 gripper_link_transforms=env_builder_args.pop("gripper_link_transforms"),
                                                 table_height=env_builder_args.pop("table_height"),
                                                 spawn_table=env_builder_args.pop("spawn_table", True),
+                                                object_spawn_area_minmax_xy=env_builder_args.pop("object_spawn_area_minmax_xy", object_area_minmax_xy),
+                                                goal_area_minmax_xy=env_builder_args.pop("goal_area_minmax_xy", object_area_minmax_xy),
                                                 feet_contact_links=env_builder_args.pop("feet_contact_links"),
                                                 feet_bottom_links=env_builder_args.pop("feet_bottom_links"),
                                                 max_reach_height=env_builder_args.pop("max_reach_height"),
@@ -918,7 +940,7 @@ def get_kyon_args(robot_options : dict = {}):
             "terminating_contact_pairs" : [ ],
             "controlled_joints" : controlled_joints,
             "control_mode_position_delta_max" : {"default": 0.05,
-                                                 (rname, ctrl_gripper_joint): 0.001 if parallel_gripper else 0.01,
+                                                 (rname, ctrl_gripper_joint): 0.001 if parallel_gripper else 0.05,
                                                  **{(rname, j): 0.01 for j in leg_joints}},
             "randomized_dof_armature_joints" : [JOINT_FILTERS.ALL_REVOLUTE],
             "randomized_mass_links" : [LINK_FILTERS.ALL_ROBOT],

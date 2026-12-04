@@ -45,6 +45,13 @@ JOINT_FILTERS = Enum("JOINT_FILTERS",["ALL_REVOLUTE",
                                          "ALL"])
 LINK_FILTERS = Enum("LINK_FILTERS",["ALL","ALL_ROBOT"])
 
+def is_full_simulation(adapter) -> bool:
+    """Whether the adapter is a simulation with the whole BaseVecSimulationAdapter interface: spawning and altering
+    models, monitoring collisions, applying impulses, camera timings. XbotMujocoAdapter simulates
+    xbot2_mujoco's scene, whose joint and link states it sets and reads, but has none of these: for them the envs treat
+    it as the real robot."""
+    return isinstance(adapter, BaseVecSimulationAdapter) and not isinstance_noimport(adapter, "XbotMujocoAdapter")
+
 def _is_joint_revolute(joint_name : str, robot_model : Robot) -> bool:
     """Check if a joint is revolute"""
     if joint_name not in robot_model.get_joint_names():
@@ -740,7 +747,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
         self._last_preprocessed_actions = self._thzeros(self._action_helper.get_vec_action_space().shape)
 
 
-        if isinstance(self._adapter, BaseVecSimulationAdapter) and init_args.enable_link_collisions is not None:
+        if is_full_simulation(self._adapter) and init_args.enable_link_collisions is not None:
             self._adapter.set_body_collisions(init_args.enable_link_collisions)
         example_labels : dict[str,th.Tensor] = {}
         example_infos = self.get_infos(self._current_state, example_labels)
@@ -1463,7 +1470,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
         n_envs = adapter.vec_size()
         self._impulses_tracked = (self._configuration.init_args.observe_impulses and
                                   self._impulse_disturbances_enabled and
-                                  isinstance(adapter, BaseVecSimulationAdapter))
+                                  is_full_simulation(adapter))
         self._impulse_state_vec        = self._thzeros((n_envs, len(self.IMPULSE_SUBFIELDS)))
         self._impulse_force_world_xyz  = self._thzeros((n_envs, 3))
         self._impulse_startends_stime  = self._thfull(fill_value=-1.0, size=(n_envs, 2), dtype=th.float32)
@@ -2185,6 +2192,9 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
                     pass
             else:
                 raise NotImplementedError("Unexpected sub adapter "+self._adapter.sub_adapter())
+        elif isinstance_noimport(self._adapter, "XbotMujocoAdapter"):
+            # The scene is xbot2_mujoco's, built from the sources the adapter is given: no model is spawned
+            self._adapter.build_scenario()
         elif isinstance_noimport(self._adapter, "MujocoAdapter"):
             self._adapter.build_scenario(models = self._get_spawn_defs(), add_ground = self._use_simple_flat_ground)
         elif isinstance_noimport(self._adapter, "GenesisAdapter"):
@@ -2286,7 +2296,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
         # ggLog.info(f"cam pos = {cam_rel_pos}")
         # ggLog.info(f"cam quat = {cam_rel_quat}")
         try:
-            if isinstance(self._adapter, BaseVecSimulationAdapter):
+            if is_full_simulation(self._adapter):
                 body_states13 = self._adapter.getLinksState(requestedLinks = self._main_body_mon_link_ids, use_com_pose = False)[:,0,:]
                 cam_link_state[:3] += body_states13[0,:3] #body_states13[:,:,:3] # Camera is on a fixed link, so it must be set to the same pose across all links
                 cam_link_state = cam_link_state.expand(self._adapter.vec_size(),1,13)
@@ -2335,7 +2345,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
             mask = apply_impulse.reshape(self.num_envs)
             masked_assign(self._impulse_startends_stime, mask, th.stack([starts, ends], dim=-1))
             masked_assign(self._impulse_force_world_xyz, mask, forcevector.reshape(self.num_envs, 3))
-        if isinstance(self._adapter, BaseVecSimulationAdapter):
+        if is_full_simulation(self._adapter):
             self._adapter.set_link_impulses(self._main_body_ids,
                                             force_torque_xyzxyz=th.cat([forcevector, torque], dim = 1).view((self.num_envs,1,6)),
                                             durations=duration.view((self.num_envs,1)),
@@ -2370,7 +2380,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
             # the clock cannot have moved since the last adapter-data read: nothing stepped in between,
             # and resets do not advance it
             self._impulse_step_t0.copy_(self._last_adapter_clock.reshape(self.num_envs))
-        if isinstance(self._adapter, BaseVecSimulationAdapter):
+        if is_full_simulation(self._adapter):
             if self._impulse_disturbances_enabled:
                 impulse_prob_per_env_dt = 1-(1-self._configuration.init_args.impulse_probability_per_sec)**self._intendedStepLength_sec
                 apply_impulse = self._thrand((self.num_envs,1)) < impulse_prob_per_env_dt

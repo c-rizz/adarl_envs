@@ -164,8 +164,11 @@ class GrapVecEnvInitArgs():
     """Frame rate of the observation camera. With it the camera behaves as a real one: it captures a frame
     every 1/fps seconds, at a phase of its own in each env, each frame arrives after a latency, and the
     images observed are the newest frame that has arrived instead of the current state.
-    privileged_unaltered_camera and privileged_unaltered_depth show that same frame. None observes the
-    current state. Needs a simulation adapter with camera timings (MjxAdapter with the warp renderer)."""
+    privileged_unaltered_camera and privileged_unaltered_depth show that same frame. With
+    object_position_needs_view, also without observe_camera, the head camera's frames arrive the same way: the object
+    is seen in the newest frame that has arrived, and its observed position is where it was relative to the body when
+    that frame was captured. None observes the current state. Needs a simulation adapter with delays (MjxAdapter
+    with the warp renderer)."""
     obs_camera_latency_mean_sec : DistributionDef = 0.0
     """Mean time from the capture of a frame to its arrival, sampled per episode. Needs obs_camera_fps."""
     obs_camera_latency_std_sec : float = 0.0
@@ -384,6 +387,9 @@ class GraspAdapterData:
     located_object_pos : th.Tensor | None = None
     """The object position relative to the main body as red_cube_locator finds it, shape (vec, 3), zero when it is not
     found. Only produced with object_position_from_red_cube."""
+    delayed_object_pos : th.Tensor | None = None
+    """The object position relative to the main body when the head camera frame object_view_pixels is counted on was
+    captured, shape (vec, 3). Only produced with object_position_needs_view and obs_camera_fps."""
 
 KYON_HEAD_CAMERA_FRAME = "zed_front_down_left_camera_frame"
 """The front-down ZED X Mini's left imager frame, where kyon's head camera is. Attached to the pelvis by fixed joints."""
@@ -428,7 +434,15 @@ class GraspVecEnv(RobotVecEnv):
                         "randomized_light_intensity", "randomized_light_ambient", "randomized_camera_pos_m",
                         "randomized_camera_rot_deg", "image_brightness", "image_contrast", "image_gamma",
                         "image_noise_std", "randomized_depth_scale")
-    """The GrapVecEnvInitArgs fields that only act on the camera images, ignored without observe_camera."""
+    """The GrapVecEnvInitArgs fields that only act on the camera images, ignored without observe_camera, except the
+    CAMERA_TIMING_ARGS with object_position_needs_view."""
+
+    CAMERA_TIMING_ARGS = ("obs_camera_fps", "obs_camera_latency_mean_sec", "obs_camera_latency_std_sec")
+    """The CAMERA_ONLY_ARGS that also act on the object position object_position_needs_view observes, which is seen in
+    the same frames."""
+
+    HEAD_CAMERA_DELAY = "head_camera"
+    """The adapter's delay stream of the head camera's frames, and of the object position seen in them."""
 
     @property
     def _object_pose_from_adapter(self) -> bool:
@@ -569,8 +583,10 @@ class GraspVecEnv(RobotVecEnv):
         if not grasp_init_args.observe_camera:
             # Without images these have nothing to act on: back to their defaults, so that the same
             # arguments work with and without the camera.
+            camera_only_args = [name for name in self.CAMERA_ONLY_ARGS
+                                if not (grasp_init_args.object_position_needs_view and name in self.CAMERA_TIMING_ARGS)]
             camera_only_defaults = {f.name: f.default for f in dataclasses.fields(GrapVecEnvInitArgs)
-                                    if f.name in self.CAMERA_ONLY_ARGS}
+                                    if f.name in camera_only_args}
             ignored = {k: v for k, v in camera_only_defaults.items() if getattr(grasp_init_args, k) != v}
             if ignored:
                 ggLog.warn(f"observe_camera is off, ignoring the camera-only arguments "
@@ -989,10 +1005,25 @@ class GraspVecEnv(RobotVecEnv):
         # if the adapter is asked for its pose or its velocity.
         object_links = ([self._grasping_conf.grasping_init_args.target_object_link]
                         if self._object_pose_from_adapter or self._link_velocities_from_adapter else [])
+        # With a camera frame rate the head camera's frames arrive late, and with object_position_needs_view the
+        # object position is seen in the same frames: the object and the body are sampled with them, so that the
+        # position is where the object was relative to the body when the frame was captured.
+        self._delayed_camera = self._grasping_conf.grasping_init_args.obs_camera_fps is not None
+        self._delayed_object_view = self._delayed_camera and self._grasping_conf.grasping_init_args.object_position_needs_view
+        if self._delayed_camera and not is_full_simulation(self._adapter):
+            raise RuntimeError(f"obs_camera_fps needs a simulation adapter with delays, a real camera has a timing of its own. "
+                               f"Got a {type(self._adapter).__name__}")
+        delayed_view_links = ([tuple(self._grasping_conf.grasping_init_args.target_object_link),
+                               tuple(self._configuration.main_body_link)]
+                              if self._delayed_object_view else [])
         self._adapter.set_monitored_links(self._adapter.get_monitored_links() +
                                           object_links +
                                           self._grasping_conf.grasping_init_args.manipulator_tip_links + 
-                                          self._grasping_conf.grasping_init_args.feet_bottom_links)
+                                          self._grasping_conf.grasping_init_args.feet_bottom_links,
+                                          delays = {link : self.HEAD_CAMERA_DELAY for link in delayed_view_links})
+        # The object, then the body
+        self._delayed_view_link_ids = (self._adapter.get_monitored_links_ids(delayed_view_links)
+                                       if self._delayed_object_view else None)
         self._object_link_id = self._adapter.get_monitored_links_ids(object_links) if object_links else None
         self._gripper_link_ids = self._adapter.get_monitored_links_ids(self._grasping_conf.grasping_init_args.manipulator_tip_links)
         self._feet_bottom_link_ids = self._adapter.get_monitored_links_ids(self._grasping_conf.grasping_init_args.feet_bottom_links)
@@ -1007,18 +1038,16 @@ class GraspVecEnv(RobotVecEnv):
         if not self._grasping_conf.use_head_cam_as_ui_camera:
             monitored_cameras.append(self._grasp_ui_camera_name)
         ggLog.info(f"setting monitored_cameras to {monitored_cameras}")
-        self._adapter.set_monitored_cameras(monitored_cameras)
-        if self._grasping_conf.grasping_init_args.obs_camera_fps is not None:
-            if not is_full_simulation(self._adapter):
-                raise RuntimeError(f"obs_camera_fps needs a simulation adapter with camera timings, a real camera has a timing of its own. "
-                                   f"Got a {type(self._adapter).__name__}")
+        self._adapter.set_monitored_cameras(monitored_cameras,
+                                            delays = {self._head_camera_name : self.HEAD_CAMERA_DELAY} if self._delayed_camera else None)
+        if self._delayed_camera:
             latency_std_sec = self._grasping_conf.grasping_init_args.obs_camera_latency_std_sec
             # Each episode draws its mean latency, each frame its own latency around it
-            self._adapter.set_camera_timing(self._observation_camera,
-                                            fps = self._grasping_conf.grasping_init_args.obs_camera_fps,
-                                            latency = ("normal", (0.0, latency_std_sec)) if latency_std_sec > 0 else 0.0,
-                                            latency_offset = self._grasping_conf.grasping_init_args.obs_camera_latency_mean_sec,
-                                            seed = self._configuration.init_args.seed)
+            self._adapter.define_delay(self.HEAD_CAMERA_DELAY,
+                                       fps = self._grasping_conf.grasping_init_args.obs_camera_fps,
+                                       latency = ("normal", (0.0, latency_std_sec)) if latency_std_sec > 0 else 0.0,
+                                       latency_offset = self._grasping_conf.grasping_init_args.obs_camera_latency_mean_sec,
+                                       seed = self._configuration.init_args.seed)
 
         if ((self._grasping_conf.grasping_init_args.observe_camera or self._grasping_conf.grasping_init_args.object_position_needs_view)
                 and hasattr(self._adapter, "set_link_camera_visibility")):
@@ -1640,7 +1669,7 @@ class GraspVecEnv(RobotVecEnv):
         vec_size, H, W = depth_m.shape
         cam_pose, obj_pose = self._adapter.get_camera_view_poses(self._head_camera_name,
                                                                  [self._grasping_conf.grasping_init_args.target_object_link],
-                                                                 apply_camera_timing=True)
+                                                                 use_delayed=True)
         obj_pose = obj_pose[:, 0]
         fx = self._object_view_fx
         cx, cy = (W-1)/2, (H-1)/2
@@ -1753,7 +1782,8 @@ class GraspVecEnv(RobotVecEnv):
             # produces the color and the depth buffer together.
             renderings = self._adapter.get_camera_images([self._observation_camera],
                                                          rgb = gray_enabled,
-                                                         depth = depth_enabled or self._grasping_conf.grasping_init_args.object_position_needs_view)
+                                                         depth = depth_enabled or self._grasping_conf.grasping_init_args.object_position_needs_view,
+                                                         use_delayed = self._delayed_camera)
             self._update_camera_frame_age(renderings.times[:, 0])
             want_unaltered_gray = self._grasping_conf.grasping_init_args.privileged_unaltered_camera
             want_unaltered_depth = self._grasping_conf.privileged_unaltered_depth
@@ -1764,7 +1794,7 @@ class GraspVecEnv(RobotVecEnv):
                 unaltered_renderings = self._adapter.get_original_visuals_camera_images([self._observation_camera],
                                                                                         rgb = want_unaltered_gray,
                                                                                         depth = want_unaltered_depth,
-                                                                                        apply_camera_timing = True)
+                                                                                        use_delayed = self._delayed_camera)
             if gray_enabled:
                 gray_image = self._rendering_to_gray(renderings.rgb[0])
                 # Back in [0,255], matching the uint8 substate
@@ -1810,8 +1840,16 @@ class GraspVecEnv(RobotVecEnv):
             if self._grasping_conf.grasping_init_args.observe_camera:
                 view_depth = renderings.depth[0]
             else:
-                view_depth = self._adapter.get_camera_images([self._head_camera_name], rgb=False, depth=True).depth[0]
+                view_depth = self._adapter.get_camera_images([self._head_camera_name], rgb=False, depth=True,
+                                                             use_delayed=self._delayed_camera).depth[0]
             object_view_pixels = self._object_view_pixels(self._rendering_to_metric_depth(view_depth))
+        delayed_object_pos = None
+        if self._delayed_object_view:
+            # Where the object was relative to the body at the capture of the frame the view is judged on
+            delayed_object_body_poses = self._adapter.getLinksPose(self._delayed_view_link_ids, use_delayed=True)
+            delayed_body_pose = delayed_object_body_poses[:, 1]
+            delayed_object_pos = th_quat_rotate(delayed_object_body_poses[:, 0, :3] - delayed_body_pose[:, :3],
+                                                th_quat_conj(delayed_body_pose[:, 3:7]))
         located_object_pos = None
         if self._grasping_conf.grasping_init_args.object_position_from_red_cube:
             located_object_pos, object_view_pixels = self._locate_red_cube()
@@ -1845,7 +1883,8 @@ class GraspVecEnv(RobotVecEnv):
                                 obs_unaltered_depth_image = obs_unaltered_depth_image,
                                 obs_unaltered_gray_image = obs_unaltered_gray_image,
                                 object_view_pixels = object_view_pixels,
-                                located_object_pos = located_object_pos)
+                                located_object_pos = located_object_pos,
+                                delayed_object_pos = delayed_object_pos)
 
     def _update_camera_frame_age(self, frame_times : th.Tensor) -> None:
         """Set cam_frame_age from the sim times of the frames just fetched, shape (vec,): the env time elapsed since
@@ -1989,7 +2028,8 @@ class GraspVecEnv(RobotVecEnv):
             else:
                 self._object_in_view = (adapter_data.object_view_pixels >=
                                         grasp_init_args.object_view_min_pixels).to(self._obs_dtype)
-                seen_object_pos = object_pose[:, :3].expand(self.num_envs, 3)
+                seen_object_pos = (adapter_data.delayed_object_pos if adapter_data.delayed_object_pos is not None
+                                   else object_pose[:, :3].expand(self.num_envs, 3))
             self._last_seen_object_pos = th.where(self._object_in_view.unsqueeze(1) > 0,
                                                   seen_object_pos,
                                                   self._last_seen_object_pos)
@@ -2663,7 +2703,7 @@ class GraspVecEnv(RobotVecEnv):
                                               vec_mask=vec_mask)
             if is_full_simulation(self._adapter):
                 # With obs_camera_fps the episode starts from a frame of its initial state, and draws its mean latency
-                self._adapter.reset_camera_frames(vec_mask)
+                self._adapter.reset_delays(vec_mask)
         else:
             raise RuntimeError(f"Cannot run simulation initialization on non-simulated adapter")
 

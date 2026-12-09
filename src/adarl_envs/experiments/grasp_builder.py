@@ -180,7 +180,9 @@ def runner_builder(seed,
                                     camera_names = env_builder_args.get("xbot_mujoco_camera_names"),
                                     timestep = env_builder_args.get("xbot_mujoco_timestep"),
                                     reference_filter_cutoff_frequency = 20.0 if env_builder_args.get("enable_reference_filter", True) else 0.0,
-                                    viewer = "native" if show_gui else "none")
+                                    # with show_gui, environment 0's viewer, of the kind xbot_mujoco_viewer says
+                                    viewer = env_builder_args.get("xbot_mujoco_viewer", "native") if show_gui else "none",
+                                    web_port = env_builder_args.get("xbot_mujoco_web_port", 8080))
     elif mode == "mujoco":
         from adarl.adapters.MujocoJointImpedanceAdapter import MujocoJointImpedanceAdapter
         # num_envs environments, simulated on up to one CPU thread each (mujoco.batch)

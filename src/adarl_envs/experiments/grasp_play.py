@@ -23,7 +23,7 @@ import adarl_envs
 from adarl_envs.paths import descriptions_dir
 import adarl.utils.dbg.dbg_img as dbg_img
 from adarl.utils.keyboard_listener import KeyboardListener
-from adarl.utils.tensor_trees import map_tensor_tree, TensorTree
+from adarl.utils.tensor_trees import map_tensor_tree, flatten_tensor_tree, TensorTree
 import adarl.utils.sigint_handler
 from adarl_envs.experiments.grasp_builder import centgrasp_singleenv_builder
 from adarl_envs.env.GraspVecEnv import GraspVecEnv
@@ -168,6 +168,9 @@ def xbot_mujoco_kyon_grasp_scene() -> dict[str,Any]:
         # The training's timestep (grasp_builder's mjx sim_dt), which divides the step length, instead of the 1ms of
         # kyon_mujoco, the period of xbot2-core's loop, which is not run here
         "xbot_mujoco_timestep" : 1/1024,
+        # With --gui, the viewer of environment 0: "web" (MuJoCo Studio on xbot_mujoco_web_port) or "native"
+        "xbot_mujoco_viewer" : "web",
+        "xbot_mujoco_web_port" : 8091,
         # world_flat_ground.xml has its floor at z=-1, the env's world at z=0
         "xbot_sim_world_origin_xyz" : (0.0, 0.0, -1.0),
     }
@@ -469,7 +472,31 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                 env_builder_args = env_builder_args,
                 step_length_sec = step_length_sec,
                 render=args["publishimg"],
+                publish_obs_cam=args["publish_obs_cam"],
                 deterministic = not args["stochastic"])
+
+
+OBS_CAMERA_STREAMS = {f"base.{GraspVecEnv.STATE_CAMERA}" : "obs_gray",
+                      f"base.{GraspVecEnv.STATE_DEPTH}" : "obs_depth"}
+"""The debug image stream each camera image of the policy's observation is published on, by observation key (the
+path in the observation, joined by dots)."""
+
+def publish_obs_camera(obs : TensorTree[th.Tensor]) -> int:
+    """Publishes the camera images of the observation, as the policy gets them, on the debug image streams of
+    OBS_CAMERA_STREAMS. Float images are in [0, 1], uint8 ones in [0, 255]. Returns how many it published."""
+    published = 0
+    for path, img in flatten_tensor_tree(obs).items():
+        stream = OBS_CAMERA_STREAMS.get(".".join(path))
+        if stream is None:
+            continue
+        img = img.detach().cpu()
+        while img.ndim > 3: # leading dimensions, e.g. a history, keep the newest
+            img = img[-1]
+        if img.dtype != th.uint8:
+            img = (img.clamp(0.0, 1.0)*255).to(th.uint8)
+        dbg_img.helper.publishDbgImg(stream, img_callback=lambda img=img: img)
+        published += 1
+    return published
 
 
 
@@ -477,10 +504,11 @@ def play(seed, folderName, run_id, args,
          env_builder : EnvBuilderProtocol,
          env_builder_args : dict[str,Any],
          step_length_sec : float, render : bool,
-         deterministic : bool):
+         deterministic : bool,
+         publish_obs_cam : bool = False):
 
     ggLog.info(f"Starting run")
-    if render:
+    if render or publish_obs_cam:
         adarl.utils.dbg.dbg_img.helper.enable_web_dbg(True)
     log_folder, session = adarl.utils.session.adarl_startup(   __file__,
                                                         inspect.currentframe(),
@@ -603,6 +631,9 @@ def play(seed, folderName, run_id, args,
             ep_wall_duration = 0
             rt = args["rt_factor"]
             model.reset_hidden_state()
+            if publish_obs_cam and publish_obs_camera(obs) == 0:
+                ggLog.warn(f"--publish-obs-cam: the observation has no camera image, its keys are "
+                           f"{list(flatten_tensor_tree(obs).keys())}")
             if render:
                 img = env.render()
                 dbg_img.helper.publishDbgImg("render", img_callback=lambda: img)
@@ -631,6 +662,8 @@ def play(seed, folderName, run_id, args,
                 record_time("post env step")
                 record_time("post print")
                 t1_step = time.monotonic()
+                if publish_obs_cam:
+                    publish_obs_camera(obs)
                 if render:
                     img = env.render()
                     dbg_img.helper.publishDbgImg("render", img_callback=lambda: img)
@@ -772,6 +805,7 @@ if __name__ == "__main__":
     ap.add_argument("--resolution", default=240, type=int, help="Vertical video resolution")
     ap.add_argument("--stochastic", default=False, action='store_true', help="Force the policy to be stochastic")
     ap.add_argument("--publishimg", default=False, action='store_true', help="publish rendered images to the web dbg server")
+    ap.add_argument("--publish-obs-cam", default=False, action='store_true', help="Publish the camera images the policy observes, as the debug image streams obs_gray and obs_depth")
     ap.add_argument("--verbose-recording", default=False, action='store_true', help="Print detailed infos about the env step timings and outputs")
     ap.add_argument("--agent-device", default="cpu", type=str, help="Device to load the model on (cpu or cuda)")
     ap.add_argument("-zmqip",  "--xbotzmq-remote-ip", default="127.0.0.1", type=str, help="If in xbot-zmq mode, the ip to connect to for receiving observations and sending actions")

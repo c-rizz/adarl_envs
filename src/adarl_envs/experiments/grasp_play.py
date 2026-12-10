@@ -594,6 +594,7 @@ def play(seed, folderName, run_id, args,
                     elif cmd == "interactive" and not manual:
                         print(  f" Gamepad control via joyzmq. Start a publisher first:\n"
                                 f"   joyzmq-keyboard  (keyboard)   or   joyzmq-joystick  (joystick)\n"
+                                f"   The goal starts at the middle of the goal area and stays within it\n"
                                 f"   left stick:  move the goal forward/back (x) and left/right (y)\n"
                                 f"   right stick: move the goal up/down (z)\n"
                                 f"   d-pad: camera pitch/yaw,  LB/RB: camera zoom\n"
@@ -645,6 +646,11 @@ def play(seed, folderName, run_id, args,
             if isinstance(base_env, GraspVecEnv):
                 # goal is the target object pose, as a (xyz, xyzw) vector
                 goal_pose = base_env.get_goals()[0].clone()
+                if interactive:
+                    # The gamepad moves the goal from the middle of the area goals are sampled in, within it
+                    goal_pose = base_env.bound_goals_to_area(goal_pose.unsqueeze(0), center=True)[0]
+                    base_env.set_goals(goal_pose.unsqueeze(0).clone())
+                    base_env._set_goal_cube_marker_pose(base_env._all_vecs)
             while not done:
                 t0 = time.monotonic()
                 set_disable_clear_recorded_times(True)
@@ -697,6 +703,7 @@ def play(seed, folderName, run_id, args,
                         cam_pose = base_env.get_cam_pose()
                         base_env.set_cam_pose(cam_pose + th.as_tensor(cam_dist_pitch_yaw_diff, device=cam_pose.device))
                         goal_pose[:3] = goal_pose[:3] + th.as_tensor(goal_diff_xyz, device=goal_pose.device)
+                        goal_pose = base_env.bound_goals_to_area(goal_pose.unsqueeze(0))[0]
                         base_env.set_goals(goal_pose.unsqueeze(0).clone())
                         base_env._set_goal_cube_marker_pose(base_env._all_vecs)
                 if manual:

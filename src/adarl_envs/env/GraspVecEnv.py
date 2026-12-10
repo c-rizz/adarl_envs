@@ -2550,14 +2550,7 @@ class GraspVecEnv(RobotVecEnv):
             sampled_goal_obj_pose_v_xyzxyzw = self._thtens(reset_options["goal_pose"])
             # record_time("GraspVecEnv._set_current_ep_config: using provided goal pose")
         else:
-            max_obj_z = self._thtens(self._grasping_conf.grasping_init_args.max_reach_height).expand(self.num_envs,1)
-            min_goal_z = min_obj_z
-            if self._grasping_conf.grasping_init_args.reward_object_pose_gate == "lift":
-                min_goal_z = min_goal_z + self._grasping_conf.grasping_init_args.reward_object_lift_height
-            goal_obj_minmax_z = th.stack([min_goal_z.view(self.num_envs,1),
-                                        max_obj_z], dim=1).unsqueeze(2).view(self.num_envs,2,1)
-            goal_obj_area_minmax_xyz = th.cat([self._grasping_conf.goal_obj_area_minmax_xy.expand(self.num_envs,2,2),
-                                                goal_obj_minmax_z], dim=2)
+            goal_obj_area_minmax_xyz = self._goal_area_minmax_xyz(table_height, object_rest_half_height)
             sampled_goal_obj_pose_v_xyz = unnormalize(self._thrand((self.num_envs,3))*2-1,
                                                             goal_obj_area_minmax_xyz[:,0],
                                                             goal_obj_area_minmax_xyz[:,1])
@@ -2601,6 +2594,31 @@ class GraspVecEnv(RobotVecEnv):
 
     def get_goals(self):
         return self._grasping_episode_config.goal_object_pose
+
+    def _goal_area_minmax_xyz(self, table_height : th.Tensor, object_rest_half_height : th.Tensor) -> th.Tensor:
+        """The world box the goal object positions are sampled in, shape (envs, 2, 3) as (min, max) xyz:
+        goal_area_minmax_xy, and from just above the object's rest height on its surface (plus
+        reward_object_lift_height with the lift gate) up to max_reach_height. The heights have shape (envs,)."""
+        min_goal_z = table_height + object_rest_half_height + 0.005
+        if self._grasping_conf.grasping_init_args.reward_object_pose_gate == "lift":
+            min_goal_z = min_goal_z + self._grasping_conf.grasping_init_args.reward_object_lift_height
+        max_goal_z = self._thtens(self._grasping_conf.grasping_init_args.max_reach_height).expand(self.num_envs)
+        goal_minmax_z = th.stack([min_goal_z, max_goal_z], dim=1).unsqueeze(2) # (envs, 2, 1)
+        return th.cat([self._grasping_conf.goal_obj_area_minmax_xy.expand(self.num_envs,2,2), goal_minmax_z], dim=2)
+
+    def bound_goals_to_area(self, goal_object_pose_vec_xyzxyzw : th.Tensor, center : bool = False) -> th.Tensor:
+        """Goal object poses, in the heading frame as set_goals takes them, with their positions brought into the
+        world box the goals of the current episodes are sampled in (see _goal_area_minmax_xyz): clamped to it, or
+        with center at its center. The orientations are kept."""
+        goal_minmax_xyz = self._goal_area_minmax_xyz(self._grasping_episode_config.table_height,
+                                                     self._grasping_episode_config.object_rest_half_height)
+        body_pose = self._current_episode_config.vec_body_pose_xyzxyzw
+        world_pose = self._goal_to_world(goal_object_pose_vec_xyzxyzw, body_pose)
+        if center:
+            world_xyz = goal_minmax_xyz.mean(dim=1)
+        else:
+            world_xyz = th.maximum(th.minimum(world_pose[:,:3], goal_minmax_xyz[:,1]), goal_minmax_xyz[:,0])
+        return self._world_to_goal(th.cat([world_xyz, world_pose[:,3:7]], dim=1), body_pose)
 
     @override
     def are_states_terminal(self, states) -> th.Tensor:

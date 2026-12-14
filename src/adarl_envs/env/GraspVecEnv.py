@@ -331,6 +331,38 @@ class GrapVecEnvInitArgs():
     None disables the gate."""
     reward_object_pose_gate_distance : float = 0.05
     """Distance scale, in meters, of the "hand" reward_object_pose_gate."""
+    drop_command : bool = False
+    """The policy can be told to drop the object: a drop flag, observed by the actor and by the critic, switches on
+    during the episodes (see drop_start_probability, drop_rate_per_sec and drop_rate_at_goal_per_sec, or set_drop) and
+    stays on until the episode ends. While it is on, the object rewards (object pose, gripper pose, gripper close,
+    gripper grasp, object lift) are held at their maximum, as when holding the object at its goal, so that being told to
+    drop it costs nothing and the policy has no reason to avoid it (drop_rate_at_goal_per_sec makes it depend on the
+    object position), and the drop rewards (reward_drop_*) count. Off, the flag is not observed, and
+    the drop rates and rewards must be zero."""
+    drop_start_probability : float = 0.0
+    """Probability that the drop flag is already on when an episode starts."""
+    drop_rate_per_sec : float = 0.0
+    """Rate, per second, at which the drop flag switches on during an episode: at each step it does with probability
+    1-exp(-rate*step length). drop_rate_at_goal_per_sec replaces it while the object is near its goal."""
+    drop_rate_at_goal_per_sec : float = 0.0
+    """The drop_rate_per_sec while the object is within drop_goal_distance of its goal."""
+    drop_goal_distance : float = 0.05
+    """Object-goal distance, in meters, within which drop_rate_at_goal_per_sec applies."""
+    success_goal_distance : float = 0.05
+    """Object-goal distance, in meters, within which the object counts as brought to its goal: the success info
+    is 1 once ep_min_obj2goal_dist gets below it."""
+    reward_drop_contact_weight : float = 0.0
+    """Penalty, while the drop flag is on, for the gripper touching the object: -1 while any gripper link does."""
+    reward_drop_release_weight : float = 0.0
+    """Reward, while the drop flag is on, for the gripper being away from the object: the object-gripper distance over
+    drop_release_distance, capped at 1."""
+    drop_release_distance : float = 0.05
+    """Object-gripper distance, in meters, at which reward_drop_release_weight reaches its maximum."""
+    reward_drop_object_xyvel_weight : float = 0.0
+    """Penalty, while the drop flag is on, on the object's horizontal speed: -tanh(speed/drop_object_speed_scale), with
+    the speed from the object's world position over the last step."""
+    drop_object_speed_scale : float = 0.1
+    """Speed, in m/s, at which the reward_drop_object_xyvel_weight penalty reaches tanh(1) (0.76) of its maximum."""
     gripper_closes_at_lower_limit : bool = True
     """Whether the gripper joints are closed at their lower control limit (and open at the upper
     one). Set to False for grippers with the opposite convention."""
@@ -422,6 +454,7 @@ class GraspVecEnv(RobotVecEnv):
     STATE_DEPTH_UNALTERED = "depth_unaltered"
     STATE_CAMERA_UNALTERED = "camera_unaltered"
     STATE_BLIND = "blind"
+    STATE_DROP = "drop"
     STATE_VISUAL_RANDOMIZATIONS = "visual_randomizations"
 
     SCENE_VISUAL_RANDOMIZATIONS = ("ground_tint","object_color","light_tilt_deg","light_intensity","light_ambient",
@@ -506,6 +539,9 @@ class GraspVecEnv(RobotVecEnv):
         object_lift : th.Tensor
         joint_stand_position : th.Tensor
         joint_stand_velocity : th.Tensor
+        drop_contact : th.Tensor
+        drop_release : th.Tensor
+        drop_object_xyvel : th.Tensor
 
 
     @dataclass
@@ -531,6 +567,8 @@ class GraspVecEnv(RobotVecEnv):
         """1 in the blind episodes, 0 in the others, see blind_episodes_ratio."""
         depth_degraded : th.Tensor
         """1 in the episodes whose depth is degraded, 0 in the others, see stereo_degradation_ratio."""
+        drop : th.Tensor
+        """1 while the policy is told to drop the object, 0 otherwise, see drop_command."""
 
     GRASPING_POSES = IntEnum(       "GRASPING_POSES", [
                                     "GOAL_POSE",
@@ -573,6 +611,8 @@ class GraspVecEnv(RobotVecEnv):
     SELF_COLLISION = IntEnum("SELF_COLLISION", ["CONTACT"], start=0)
 
     BLIND = IntEnum("BLIND", [      "BLIND"], start=0)
+
+    DROP = IntEnum("DROP", [        "DROP"], start=0)
 
     OBJECT_LIFT = IntEnum("OBJECT_LIFT", ["LIFT"], start=0)
 
@@ -750,7 +790,10 @@ class GraspVecEnv(RobotVecEnv):
                 self_collision = self._thtens(grasp_init_args.reward_self_collision_weight),
                 object_lift = self._thtens(grasp_init_args.reward_object_lift_weight),
                 joint_stand_position = self._thtens(grasp_init_args.reward_joint_stand_position_weight),
-                joint_stand_velocity = self._thtens(grasp_init_args.reward_joint_stand_velocity_weight)
+                joint_stand_velocity = self._thtens(grasp_init_args.reward_joint_stand_velocity_weight),
+                drop_contact = self._thtens(grasp_init_args.reward_drop_contact_weight),
+                drop_release = self._thtens(grasp_init_args.reward_drop_release_weight),
+                drop_object_xyvel = self._thtens(grasp_init_args.reward_drop_object_xyvel_weight)
         )
         self._sub_rewards_enabled = {k:v for k,v in dataclasses.asdict(self._sub_rewards_weights2).items() if v!=0.0}
         self._sub_rewards_enabled_weights_th = self._thtens([v for v in self._sub_rewards_enabled.values()])
@@ -768,7 +811,15 @@ class GraspVecEnv(RobotVecEnv):
                                                         table_height = self._thzeros((num_envs,)),
                                                         object_rest_half_height = self._thzeros((num_envs,)),
                                                         blind = self._thzeros((num_envs,)),
-                                                        depth_degraded = self._thzeros((num_envs,)))
+                                                        depth_degraded = self._thzeros((num_envs,)),
+                                                        drop = self._thzeros((num_envs,)))
+        if not grasp_init_args.drop_command:
+            drop_settings = {name : getattr(grasp_init_args, name)
+                             for name in ("drop_start_probability", "drop_rate_per_sec", "drop_rate_at_goal_per_sec",
+                                          "reward_drop_contact_weight", "reward_drop_release_weight",
+                                          "reward_drop_object_xyvel_weight")}
+            if any(v != 0.0 for v in drop_settings.values()):
+                raise ValueError(f"The drop rates and rewards need drop_command, got {drop_settings}")
         if grasp_init_args.object_position_needs_view:
             if not grasp_init_args.observe_object_position or grasp_init_args.observe_object_pose:
                 raise ValueError(f"object_position_needs_view needs observe_object_position, and not observe_object_pose: what "
@@ -955,6 +1006,8 @@ class GraspVecEnv(RobotVecEnv):
         self._stats["ep_obj_travel"] = self._thzeros((self._configuration.vec_size,))
         self._stats["ep_avg_obj_z"] = self._thzeros((self._configuration.vec_size,))
         self._stats["ep_obj_in_view"] = self._thzeros((self._configuration.vec_size,))
+        self._stats["ep_min_obj2goal_dist"] = self._thzeros((self._configuration.vec_size,))
+        self._stats["success"] = self._thzeros((self._configuration.vec_size,))
 
     @override
     def _build(self):
@@ -1396,6 +1449,29 @@ class GraspVecEnv(RobotVecEnv):
             self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_BLIND,
                                                                  blind_state_helper,
                                                                  obs_defs={"privileged":{"observable":True,"concatenate":True,"noise":None}})
+
+        if self._grasping_conf.grasping_init_args.drop_command:
+            drop_state_helper = ThBoxStateHelper(field_names=[e for e in self.DROP],
+                                                 dtype=self._obs_dtype,
+                                                 th_device=self._th_device,
+                                                 field_size=(1,),
+                                                 fields_minmax={self.DROP.DROP: [0, 1]},
+                                                 vec_size=adapter.vec_size(),
+                                                 history_length=1,
+                                                 observation_definitions={
+                                                    "base": ThBoxStateHelper.SimpleObsDef(
+                                                            obs_history_length=1,
+                                                            observable_fields=None,
+                                                            observable_subfields=None),
+                                                    "privileged": ThBoxStateHelper.SimpleObsDef(
+                                                            obs_history_length=1,
+                                                            observable_fields=None,
+                                                            observable_subfields=None)})
+            # The command: the actor has to see it to follow it
+            self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_DROP,
+                                                                 drop_state_helper,
+                                                                 obs_defs={"base":{"observable":True,"concatenate":True,"noise":None},
+                                                                           "privileged":{"observable":True,"concatenate":True,"noise":None}})
 
         self._build_visual_randomizations()
         if len(self._visual_randomizations) > 0:
@@ -2089,6 +2165,8 @@ class GraspVecEnv(RobotVecEnv):
             new_inst_state[self.STATE_CAMERA_UNALTERED] = {self.CAMERA_FIELDS.IMAGE: adapter_data.obs_unaltered_gray_image}
         if self._grasping_conf.grasping_init_args.blind_episodes_ratio > 0:
             new_inst_state[self.STATE_BLIND] = {self.BLIND.BLIND: self._grasping_episode_config.blind.view(self.num_envs,1).to(self._obs_dtype)}
+        if self._grasping_conf.grasping_init_args.drop_command:
+            new_inst_state[self.STATE_DROP] = {self.DROP.DROP: self._grasping_episode_config.drop.view(self.num_envs,1).to(self._obs_dtype)}
         if len(self._visual_randomizations) > 0:
             # constant within an episode: refreshed by _set_current_ep_config, not recomputed here
             new_inst_state[self.STATE_VISUAL_RANDOMIZATIONS] = self._visual_randomization_state_vec.unsqueeze(1)
@@ -2267,6 +2345,28 @@ class GraspVecEnv(RobotVecEnv):
         object_lift = state[self.STATE_OBJECT_LIFT][:,0,self.OBJECT_LIFT.LIFT,0]
         reward_object_lift = (object_lift/self._grasping_conf.grasping_init_args.reward_object_lift_height).clamp(0.0, 1.0)
 
+        # ---- Dropping the object, see drop_command ----
+        grasp_init_args = self._grasping_conf.grasping_init_args
+        if grasp_init_args.drop_command:
+            drop = state[self.STATE_DROP][:,0,self.DROP.DROP,0]
+            hold = 1-drop
+            # Held at their maximum of 1 while dropping, see drop_command
+            reward_object_pose = reward_object_pose*hold + drop
+            reward_gripper_pose = reward_gripper_pose*hold + drop
+            reward_gripper_close = reward_gripper_close*hold + drop
+            reward_gripper_grasp = reward_gripper_grasp*hold + drop
+            reward_object_lift = reward_object_lift*hold + drop
+            object_contact = state[self.STATE_GRIPPER][:,0,self.GRIPPER.OBJECT_CONTACT].amax(dim=1)
+            reward_drop_contact = -object_contact*drop
+            reward_drop_release = (obj2hand_dist_raw/grasp_init_args.drop_release_distance).clamp(0.0, 1.0)*drop
+            abs_obj_xy = state[self.STATE_GRASPING][:,:2,self.GRASPING_POSES.ABS_OBJECT_POSE,:2] # now and the step before
+            obj_xy_speed = th.linalg.norm(abs_obj_xy[:,0]-abs_obj_xy[:,1], dim=-1)/last_step_dt.clamp(min=1e-6)
+            reward_drop_object_xyvel = -th.tanh(obj_xy_speed/grasp_init_args.drop_object_speed_scale)*drop
+        else:
+            reward_drop_contact = th.zeros_like(reward_object_lift)
+            reward_drop_release = th.zeros_like(reward_object_lift)
+            reward_drop_object_xyvel = th.zeros_like(reward_object_lift)
+
         record_time("GraspVecEnv.compute_rewards: grasping rewards")
         # ------------------ BODY POSTURE REWARDS ----------------
         
@@ -2318,6 +2418,8 @@ class GraspVecEnv(RobotVecEnv):
             reward_gripper_close = th.zeros_like(reward_gripper_close)
             reward_gripper_grasp = th.zeros_like(reward_gripper_grasp)
             reward_object_lift = th.zeros_like(reward_object_lift)
+            reward_drop_release = th.zeros_like(reward_drop_release)
+            reward_drop_object_xyvel = th.zeros_like(reward_drop_object_xyvel)
         if self._grasping_conf.grasping_init_args.blind_episodes_ratio > 0:
             # Read from the state: at the end of an episode the configuration may already be the next one's
             sighted = 1-state[self.STATE_BLIND][:,0,self.BLIND.BLIND,0]
@@ -2326,6 +2428,9 @@ class GraspVecEnv(RobotVecEnv):
             reward_gripper_close = reward_gripper_close*sighted
             reward_gripper_grasp = reward_gripper_grasp*sighted
             reward_object_lift = reward_object_lift*sighted
+            reward_drop_contact = reward_drop_contact*sighted
+            reward_drop_release = reward_drop_release*sighted
+            reward_drop_object_xyvel = reward_drop_object_xyvel*sighted
 
         # ---- Standing still, in the blind episodes ----
         if self._grasping_conf.grasping_init_args.blind_episodes_ratio > 0:
@@ -2360,7 +2465,10 @@ class GraspVecEnv(RobotVecEnv):
             self_collision = reward_self_collision,
             object_lift = reward_object_lift,
             joint_stand_position = reward_stand_position,
-            joint_stand_velocity = reward_stand_velocity
+            joint_stand_velocity = reward_stand_velocity,
+            drop_contact = reward_drop_contact,
+            drop_release = reward_drop_release,
+            drop_object_xyvel = reward_drop_object_xyvel
         )
         sub_rew_unscaled = th.stack([dataclass2dict(raw_rewards)[k] for k in self._sub_rewards_enabled], dim=1)
         sub_rew_scaled = sub_rew_unscaled*self._sub_rewards_enabled_weights_th.unsqueeze(0)*self._grasping_conf.grasping_init_args.reward_scale
@@ -2399,6 +2507,14 @@ class GraspVecEnv(RobotVecEnv):
         obj_z = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.ABS_OBJECT_POSE,2]
         self._stats["ep_avg_obj_z"] = (self._stats["ep_avg_obj_z"]*(step_counts-1) + obj_z)/step_counts # Elements with step_count == 0 will be inf
         masked_assign(self._stats["ep_avg_obj_z"], starting_eps, obj_z)
+
+        # Smallest object-goal distance of the episode so far, and whether it got within success_goal_distance
+        goal_pose = state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.GOAL_POSE]
+        obj2goal_dist = th.linalg.norm(obj_pose[:,:3]-goal_pose[:,:3], dim = -1)
+        self._stats["ep_min_obj2goal_dist"] = th.minimum(self._stats["ep_min_obj2goal_dist"], obj2goal_dist)
+        masked_assign(self._stats["ep_min_obj2goal_dist"], starting_eps, obj2goal_dist)
+        self._stats["success"] = (self._stats["ep_min_obj2goal_dist"]
+                                  < self._grasping_conf.grasping_init_args.success_goal_distance).to(obj2goal_dist.dtype)
 
         if (self._grasping_conf.grasping_init_args.object_position_needs_view
                 or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
@@ -2448,6 +2564,8 @@ class GraspVecEnv(RobotVecEnv):
         i["obj2hand_dist"] = obj2hand_dist
         i["obj2goal_dist"] = obj2goal_dist
         i["ep_avg_obj_z"] = self._stats["ep_avg_obj_z"] # reported also with minimal_infos, which leaves the stats out
+        i["ep_min_obj2goal_dist"] = self._stats["ep_min_obj2goal_dist"]
+        i["success"] = self._stats["success"]
         if (self._grasping_conf.grasping_init_args.object_position_needs_view
                 or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
             i["ep_obj_in_view"] = self._stats["ep_obj_in_view"]
@@ -2458,6 +2576,9 @@ class GraspVecEnv(RobotVecEnv):
                 or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
             # Env time since the capture of the camera frame last used, -1 before any
             i["cam_frame_age"] = self._camera_frame_age
+        if self._grasping_conf.grasping_init_args.drop_command:
+            # 1 while the policy is told to drop the object
+            i["drop"] = state[self.STATE_DROP][:,0,self.DROP.DROP,0]
 
         sub_rews = {}
         self.compute_rewards(state, sub_rews)
@@ -2517,6 +2638,9 @@ class GraspVecEnv(RobotVecEnv):
         if blind_episodes_ratio > 0:
             blind = (self._thrand((self.num_envs,)) < blind_episodes_ratio).to(self._grasping_episode_config.blind.dtype)
             masked_assign(self._grasping_episode_config.blind, vec_mask, blind)
+        if self._grasping_conf.grasping_init_args.drop_command:
+            drop = (self._thrand((self.num_envs,)) < self._grasping_conf.grasping_init_args.drop_start_probability)
+            masked_assign(self._grasping_episode_config.drop, vec_mask, drop.to(self._grasping_episode_config.drop.dtype))
         if (self._grasping_conf.grasping_init_args.object_position_needs_view
                 or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
             # Until the object is first seen, the middle of the manipulation area, as with an adapter that cannot report it
@@ -2619,6 +2743,34 @@ class GraspVecEnv(RobotVecEnv):
         else:
             world_xyz = th.maximum(th.minimum(world_pose[:,:3], goal_minmax_xyz[:,1]), goal_minmax_xyz[:,0])
         return self._world_to_goal(th.cat([world_xyz, world_pose[:,3:7]], dim=1), body_pose)
+
+    def set_drop(self, drop : bool | th.Tensor, vec_mask : th.Tensor | None = None):
+        """Switch the drop flag (see GrapVecEnvInitArgs.drop_command) of the envs in vec_mask, all by default, on or
+        off. The state shows it from the next step."""
+        if not self._grasping_conf.grasping_init_args.drop_command:
+            raise RuntimeError("set_drop needs drop_command")
+        if vec_mask is None:
+            vec_mask = self._all_vecs
+        drop = th.as_tensor(drop, device=self._th_device).to(self._grasping_episode_config.drop.dtype).expand(self.num_envs)
+        masked_assign(self._grasping_episode_config.drop, vec_mask, drop)
+
+    def get_drop(self) -> th.Tensor:
+        """The drop flag of each env, 1 while it is told to drop the object, shape (envs,), see drop_command."""
+        return self._grasping_episode_config.drop
+
+    @override
+    def pre_step(self):
+        super().pre_step()
+        grasp_init_args = self._grasping_conf.grasping_init_args
+        if grasp_init_args.drop_command and (grasp_init_args.drop_rate_per_sec > 0 or grasp_init_args.drop_rate_at_goal_per_sec > 0):
+            # Once per step, from the state the step starts from: the flag switches on, and stays on
+            grasping = self._current_state[self.STATE_GRASPING][:,0]
+            obj2goal_dist = th.linalg.norm(grasping[:,self.GRASPING_POSES.OBJECT_POSE,:3]
+                                           - grasping[:,self.GRASPING_POSES.GOAL_POSE,:3], dim=-1)
+            rate = th.where(obj2goal_dist < grasp_init_args.drop_goal_distance,
+                            grasp_init_args.drop_rate_at_goal_per_sec, grasp_init_args.drop_rate_per_sec)
+            switch_on = self._thrand((self.num_envs,)) < 1-th.exp(-rate*self._intendedStepLength_sec)
+            masked_assign(self._grasping_episode_config.drop, switch_on, 1.0)
 
     @override
     def are_states_terminal(self, states) -> th.Tensor:

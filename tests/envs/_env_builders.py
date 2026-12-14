@@ -16,9 +16,15 @@ from unittest import mock
 import torch as th
 
 # Turns off what MujocoAdapter does not implement: with no spread the randomization blocks are
-# dropped, so nothing calls alter_model, and with no impulses nothing sets link impulses
+# dropped, so nothing calls alter_model, with no impulses nothing sets link impulses, without the
+# camera timing nothing is delayed (define_delay), and with the object position always observed
+# nothing asks what the camera sees (get_camera_view_poses)
 MUJOCO_CPU_UNSUPPORTED = {
     "impulse_probability_per_sec" :                 0.0,
+    "object_position_needs_view" :                  False,
+    "obs_camera_fps" :                              None,
+    "obs_camera_latency_mean_sec" :                 0.0,
+    "obs_camera_latency_std_sec" :                  0.0,
     "randomized_com_xyz_diff_distribution" :        ("normal", ([0.,0.,0.], [0.,0.,0.])),
     "randomized_dof_armature_ratios" :              ("uniform", [1.0, 1.0]),
     "randomized_dof_damping_ratios" :               ("uniform", [1.0, 1.0]),

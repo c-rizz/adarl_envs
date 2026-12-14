@@ -30,6 +30,10 @@ REWARD_WEIGHTS = {
     "reward_yaw_vel_track_weight" :         1.0,
     "reward_feet_linvel_weight" :           1.0,
     "reward_safety_weight" :                1.0,
+    # the reset state, which the tests edit, without the drop command: the tests that need it set it
+    "drop_start_probability" :              0.0,
+    "drop_rate_per_sec" :                   0.0,
+    "drop_rate_at_goal_per_sec" :           0.0,
 }
 
 
@@ -65,6 +69,8 @@ class TestGraspingPoses:
         obj = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.OBJECT_POSE)
         gripper = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.GRIPPER_POSE)
         poses[:, 0, gripper, :3] = poses[:, 0, obj, :3] + th.tensor([distance, 0.0, 0.0])
+        # obj2hand is measured from the gripper points
+        state[env.STATE_GRIPPER_POINTS][:, 0] = poses[:, 0, obj, :3].unsqueeze(1) + th.tensor([distance, 0.0, 0.0])
         return _rew(grasp, state, "gripper_pose")
 
     def _object_pose(self, grasp, distance : float) -> float:
@@ -100,6 +106,8 @@ class TestGripperClosing:
         obj = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.OBJECT_POSE)
         gripper = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.GRIPPER_POSE)
         poses[:, 0, gripper, :3] = poses[:, 0, obj, :3] + th.tensor([distance, 0.0, 0.0])
+        # obj2hand is measured from the gripper points
+        state[env.STATE_GRIPPER_POINTS][:, 0] = poses[:, 0, obj, :3].unsqueeze(1) + th.tensor([distance, 0.0, 0.0])
         state[env.STATE_GRIPPER][:, 0, field_index(env, env.STATE_GRIPPER, env.GRIPPER.OBJECT_CONTACT)] = contact
         return state
 
@@ -229,3 +237,118 @@ class TestSafetyTriggered:
                                            "unlike LocomotionVecEnv where it follows the decaying state")
     def test_penalty_follows_the_decaying_safety_state(self, grasp):
         assert self._safety(grasp, 0.5, 0.0) == pytest.approx(0.5*self._safety(grasp, 1.0, 0.0))
+
+
+class TestDrop:
+    """The drop command (drop_command, on in solve_grasp_env): with the drop flag on, the object rewards are at their maximum and
+    the drop rewards count; the flag switches on during the episodes, by the drop rates or by set_drop, and stays on."""
+
+    def _state(self, grasp, drop : float, gripper_distance : float = 0.0, contact : float = 0.0,
+               object_xy_shift : float = 0.0):
+        env = grasp.env
+        state = grasp.fresh_state()
+        state[env.STATE_DROP][:, 0, field_index(env, env.STATE_DROP, env.DROP.DROP)] = drop
+        poses = state[env.STATE_GRASPING]
+        obj = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.OBJECT_POSE)
+        # obj2hand is measured from the gripper points
+        state[env.STATE_GRIPPER_POINTS][:, 0] = poses[:, 0, obj, :3].unsqueeze(1) + th.tensor([gripper_distance, 0.0, 0.0])
+        state[env.STATE_GRIPPER][:, 0, field_index(env, env.STATE_GRIPPER, env.GRIPPER.OBJECT_CONTACT)] = contact
+        # the object moved horizontally since the step before
+        abs_obj = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.ABS_OBJECT_POSE)
+        poses[:, 0, abs_obj, :2] = poses[:, 1, abs_obj, :2] + th.tensor([object_xy_shift, 0.0])
+        return state
+
+    def test_drop_rewards_are_zero_without_the_flag(self, grasp):
+        rews = sub_rewards(grasp.env, self._state(grasp, drop=0.0, gripper_distance=0.5, contact=1.0, object_xy_shift=0.05))
+        assert rews["drop_contact"] == 0.0 and rews["drop_release"] == 0.0 and rews["drop_object_xyvel"] == 0.0
+
+    def test_object_rewards_are_at_their_maximum_with_the_flag(self, grasp):
+        far = sub_rewards(grasp.env, self._state(grasp, drop=0.0, gripper_distance=0.5))
+        dropping_near = sub_rewards(grasp.env, self._state(grasp, drop=1.0, gripper_distance=0.0))
+        dropping_far = sub_rewards(grasp.env, self._state(grasp, drop=1.0, gripper_distance=0.5))
+        assert dropping_far["gripper_pose"] > far["gripper_pose"]
+        for name in ("object_pose", "gripper_pose", "gripper_close", "gripper_grasp", "object_lift"):
+            if name in dropping_far:
+                args = grasp.env._grasping_conf.grasping_init_args
+                weight = getattr(args, f"reward_{name}_weight")*args.reward_scale
+                assert dropping_far[name] == pytest.approx(dropping_near[name]), name
+                assert dropping_far[name] == pytest.approx(weight), name
+
+    def test_contact_is_penalized(self, grasp):
+        assert _rew(grasp, self._state(grasp, drop=1.0, contact=1.0), "drop_contact") < 0.0
+        assert _rew(grasp, self._state(grasp, drop=1.0, contact=0.0), "drop_contact") == 0.0
+
+    def test_release_grows_with_the_distance_and_saturates(self, grasp):
+        release_distance = grasp.env._grasping_conf.grasping_init_args.drop_release_distance
+        rew = lambda d: _rew(grasp, self._state(grasp, drop=1.0, gripper_distance=d), "drop_release")
+        assert rew(0.0) == 0.0
+        assert 0.0 < rew(0.5*release_distance) < rew(release_distance)
+        assert rew(release_distance) == pytest.approx(rew(3*release_distance))
+
+    def test_object_horizontal_speed_is_penalized(self, grasp):
+        rew = lambda shift: _rew(grasp, self._state(grasp, drop=1.0, object_xy_shift=shift), "drop_object_xyvel")
+        assert rew(0.0) == 0.0
+        assert rew(0.05) < rew(0.005) < 0.0
+
+    def test_flag_switches_on_by_the_rates_and_stays_on(self, grasp):
+        env = grasp.env
+        args = env._grasping_conf.grasping_init_args
+        try:
+            env.set_drop(False)
+            env._grasping_conf.grasping_init_args = dataclasses.replace(args, drop_rate_per_sec=0.0, drop_rate_at_goal_per_sec=0.0)
+            env.pre_step()
+            assert env.get_drop()[0] == 0.0, "the flag switched on with zero rates"
+            env._grasping_conf.grasping_init_args = dataclasses.replace(args, drop_rate_per_sec=1e6, drop_rate_at_goal_per_sec=1e6)
+            env.pre_step()
+            assert env.get_drop()[0] == 1.0, "the flag did not switch on with a huge rate"
+            env._grasping_conf.grasping_init_args = dataclasses.replace(args, drop_rate_per_sec=0.0, drop_rate_at_goal_per_sec=0.0)
+            env.pre_step()
+            assert env.get_drop()[0] == 1.0, "the flag switched back off"
+        finally:
+            env._grasping_conf.grasping_init_args = args
+            env.set_drop(False)
+
+    def test_reset_draws_the_flag_from_the_start_probability(self, grasp):
+        env = grasp.env
+        args = env._grasping_conf.grasping_init_args
+        try:
+            for probability, expected in ((1.0, 1.0), (0.0, 0.0)):
+                env._grasping_conf.grasping_init_args = dataclasses.replace(args, drop_start_probability=probability)
+                grasp.runner.reset()
+                assert env.get_drop()[0] == expected
+                assert env.get_states()[env.STATE_DROP][0, 0, field_index(env, env.STATE_DROP, env.DROP.DROP)].item() == expected, \
+                    "the state does not show the flag"
+        finally:
+            env._grasping_conf.grasping_init_args = args
+            env.set_drop(False)
+
+
+class TestSuccess:
+    """ep_min_obj2goal_dist is the smallest object-goal distance of the episode so far, success is 1 once it gets
+    below success_goal_distance, and both restart with each episode."""
+
+    def _stats_after(self, grasp, step_count : int, obj2goal : float):
+        env = grasp.env
+        state = grasp.fresh_state()
+        poses = state[env.STATE_GRASPING]
+        obj = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.OBJECT_POSE)
+        goal = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.GOAL_POSE)
+        poses[:, 0, obj, :3] = poses[:, 0, goal, :3] + th.tensor([obj2goal, 0.0, 0.0])
+        state[env.STATE_INTERNAL][:, 0, field_index(env, env.STATE_INTERNAL, env.INTERNAL_FIELDS.STEP_COUNT)] = step_count
+        env._update_stats(state)
+        infos = env.get_infos(state)
+        return float(infos["ep_min_obj2goal_dist"][0]), float(infos["success"][0])
+
+    def test_min_distance_and_success_over_an_episode(self, grasp):
+        env = grasp.env
+        success_distance = env._grasping_conf.grasping_init_args.success_goal_distance
+        saved = {k: v.clone() for k, v in env._stats.items()}
+        try:
+            assert self._stats_after(grasp, 0, 0.3) == (pytest.approx(0.3), 0.0)
+            assert self._stats_after(grasp, 1, 0.5*success_distance) == (pytest.approx(0.5*success_distance), 1.0)
+            # leaving the goal keeps both
+            assert self._stats_after(grasp, 2, 0.3) == (pytest.approx(0.5*success_distance), 1.0)
+            # a new episode restarts them
+            assert self._stats_after(grasp, 0, 0.3) == (pytest.approx(0.3), 0.0)
+        finally:
+            env._stats = saved

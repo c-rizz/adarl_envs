@@ -381,6 +381,9 @@ def grasp_builder_and_args(args : dict[str,Any]):
 
     env_builder_args.update({
         "blind_episodes_ratio" : 0,
+        # As the policy was trained: it changes the observation. The flag only switches on by command (set_drop), as
+        # the drop rates are left at zero.
+        "drop_command" : args.get("drop_command", False),
         "enable_rendering" : not realworld, # the real robot's images come from camzmq, not a renderer
         "goal_resampling_probability_per_sec" : 0.0,
         "image_brightness" : ("uniform", [-0.15*r,0.15*r]),
@@ -536,6 +539,7 @@ def play(seed, folderName, run_id, args,
     ggLog.info("Built")
     control_mode = args["control"].lower().strip()
     manual = control_mode == "manual"
+    drop_command = args.get("drop_command", False)
     if control_mode=="pretrained":
         # Registers the ASAC feature extractors (e.g. DecoupledExtractor): the camera-based grasp
         # policies are ASAC, and their checkpoints cannot be rebuilt without them.
@@ -598,7 +602,8 @@ def play(seed, folderName, run_id, args,
                                 f"   left stick:  move the goal forward/back (x) and left/right (y)\n"
                                 f"   right stick: move the goal up/down (z)\n"
                                 f"   d-pad: camera pitch/yaw,  LB/RB: camera zoom\n"
-                                f"   RN: terminate episode")
+                                f"   RN: terminate episode"
+                                + (f"\n   RE: drop the object" if drop_command else ""))
                         time.sleep(1)
                         interactive = True
                         options["max_ep_steps"] = 100_000
@@ -617,7 +622,8 @@ def play(seed, folderName, run_id, args,
                 print(f" Manual joint control:\n"
                       f"   1 2 3 4 5 6 7   : increase arm joints 1-7\n"
                       f"   q w e r t y u   : decrease arm joints 1-7\n"
-                      f"   i/k pitch cam, j/l yaw cam, o/p cam distance, z terminate episode")
+                      f"   i/k pitch cam, j/l yaw cam, o/p cam distance, z terminate episode"
+                      + (f", d drop the object" if drop_command else ""))
                 time.sleep(1)
                 keyboard_listener = KeyboardListener()
             obs : TensorTree[th.Tensor]
@@ -698,6 +704,9 @@ def play(seed, folderName, run_id, args,
                         if pad.rb: cam_dist_pitch_yaw_diff[0] =  0.1
                     if gamepad.pressed_edge("RN"):
                         truncated = True
+                    if gamepad.pressed_edge("RE") and drop_command and isinstance(base_env, GraspVecEnv):
+                        base_env.set_drop(True)
+                        ggLog.info("Drop commanded")
 
                     if isinstance(base_env, GraspVecEnv):
                         cam_pose = base_env.get_cam_pose()
@@ -718,6 +727,9 @@ def play(seed, folderName, run_id, args,
                     if keyboard_listener.get_key_press_count("j")>0: cam_dist_pitch_yaw_diff[2] = -5*3.14159/180
                     if keyboard_listener.get_key_press_count("l")>0: cam_dist_pitch_yaw_diff[2] =  5*3.14159/180
                     manual_stop = keyboard_listener.get_key_press_count("z")>0
+                    if keyboard_listener.get_key_press_count("d")>0 and drop_command and isinstance(base_env, GraspVecEnv):
+                        base_env.set_drop(True)
+                        ggLog.info("Drop commanded")
                     keyboard_listener.reset_key_press_counters()
                     if isinstance(base_env, GraspVecEnv):
                         cam_pose = base_env.get_cam_pose()
@@ -762,7 +774,9 @@ def play(seed, folderName, run_id, args,
                            f" obj2goal_dist={obj2goal_dist:{'.2f' if isinstance(obj2goal_dist, (int, float)) else ''}} \t"
                            f" obj2hand_dist={obj2hand_dist:{'.2f' if isinstance(obj2hand_dist, (int, float)) else ''}}"
                            + (f" \t located_obj_err={located_obj_err:.3f}" if located_obj_err is not None else "")
-                           + (f" \t cam_frame_age={cam_frame_age*1000:.1f}ms" if cam_frame_age is not None else ""))
+                           + (f" \t cam_frame_age={cam_frame_age*1000:.1f}ms" if cam_frame_age is not None else "")
+                           + (f" \t drop={int(base_env.get_drop()[0].item())}"
+                              if drop_command and isinstance(base_env, GraspVecEnv) else ""))
             if step_count>0:
                 rewards.append(th.as_tensor(ep_reward,device="cpu").sum().item())
                 durations.append(th.as_tensor(step_count,device="cpu").item())
@@ -828,6 +842,7 @@ if __name__ == "__main__":
     ap.add_argument("--ignore-camera-fov-mismatch", default=False, action='store_true', help="If in xbot-zmq mode, only warn when the camera's field of view differs from the simulated one")
     ap.add_argument("--gamepad-addr", default="tcp://localhost:5666", type=str, help="joyzmq gamepad publisher address to connect to for interactive goal control")
     ap.add_argument("--no-obs-cam", default=False, action='store_true', help="Do not use observation camera")
+    ap.add_argument("--drop-command", default=False, action='store_true', help="The policy observes the drop flag, as one trained with drop_command: in interactive mode RE (l on joyzmq-keyboard) tells it to drop the object, in manual mode d")
     ap.add_argument("--obs-object-position-only", default=False, action='store_true', help="Without the observation camera, observe the object position without its orientation, as a policy trained with observe_object_position")
     ap.add_argument("--object-position-from-red-cube", default=False, action='store_true', help="In xbot-zmq mode with --obs-object-position-only, observe the object position as red_cube_locator finds it in the camzmq camera's color and depth, keeping the last one found while the cube is not seen. With --simpleposes-url, its distance from the published pose is printed as located_obj_err (-1 when not found)")
     ap.add_argument("--no-gray-cam",default=False, action='store_true', help="Observe only the depth image, without the grayscale one, as a policy trained with use_gray_cam=False")

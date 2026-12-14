@@ -1412,7 +1412,10 @@ def get_centauro_args(control_arms=False, robot_options : dict | None = None):
         j_eff_ctrl_lims[("centauro","twisting_pelvis_joint")] = 10000.0
     j_pos_range = 0.5
     j_pos_ctrl_lims = {k:np.array([-1.0,1.0])*j_pos_range+homing[k] for k in homing.keys()}
-    return {"model_file" : adarl.utils.utils.pkgutil_get_path("pycentauro","iit-centauro-ros-pkg/centauro_urdf/urdf/centauro.urdf.xacro"),
+    descriptions = pydescriptions.resolve("centauro_urdf",
+                                            root=descriptions_dir(),
+                                            refs=(robot_options or {}).get("description_refs"))
+    return {"model_file" : os.path.join(descriptions["centauro_urdf"], "urdf/centauro.urdf.xacro"),
             "model_kwargs" : {  "realsense":"false",
                                 "velodyne" :"false",
                                 "floating_joint":"true",
@@ -1420,7 +1423,7 @@ def get_centauro_args(control_arms=False, robot_options : dict | None = None):
                                 "add_twisting_pelvis" : "true" if add_twisting_pelvis else "false"
                                 },
             "robot_description_format" : "xacro",
-            "xacro_extra_pkg_paths" : {"centauro_urdf" : adarl.utils.utils.pkgutil_get_path("pycentauro","iit-centauro-ros-pkg/centauro_urdf")},
+            "xacro_extra_pkg_paths" : descriptions,
             "homing_joint_position" : homing,
             "homing_joint_position_references" : homing_ref,
             "robot_name" : "centauro",

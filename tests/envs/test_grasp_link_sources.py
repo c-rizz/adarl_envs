@@ -17,7 +17,10 @@ pytestmark = [pytest.mark.mujoco, pytest.mark.slow]
 
 def test_observing_the_object_without_link_velocities_needs_the_placeholder(tmp_path):
     with pytest.raises(ValueError, match="allow_link_velocity_placeholder"):
-        build_grasp_env(str(tmp_path), {"link_velocities_from_adapter" : False})
+        # the object pose observation includes the object velocity, the position-only one does not
+        build_grasp_env(str(tmp_path), {"link_velocities_from_adapter" : False,
+                                        "observe_object_pose" : True,
+                                        "observe_object_position" : False})
 
 
 def test_without_link_poses_and_velocities_from_the_adapter(tmp_path):

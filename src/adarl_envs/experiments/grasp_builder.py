@@ -33,7 +33,8 @@ def overlay_text_func(vo, a, r, te, tr, info, extra_info):
     return  (   f"\n"
                 f"Step                   {format_tensor(info.get('ep_step_count', -1), 0)}\n"+
                 f"obj2hand_dist          {format_tensor(info.get('obj2hand_dist',None), 3)}\n"
-                f"obj2goal_dist          {format_tensor(info.get('obj2goal_dist',None), 3)}\n")
+                f"obj2goal_dist          {format_tensor(info.get('obj2goal_dist',None), 3)}\n"+
+                (f"drop                   {format_tensor(info['drop'], 0)}\n" if 'drop' in info else ""))
 
 def runner_builder(seed,
                         run_folder,
@@ -350,6 +351,16 @@ def runner_builder(seed,
                                                 reward_object_lift_height = env_builder_args.pop("reward_object_lift_height", 0.02),
                                                 reward_object_pose_gate = env_builder_args.pop("reward_object_pose_gate", "hand"),
                                                 reward_object_pose_gate_distance = env_builder_args.pop("reward_object_pose_gate_distance", 0.05),
+                                                drop_command = env_builder_args.pop("drop_command", False),
+                                                drop_start_probability = env_builder_args.pop("drop_start_probability", 0.0),
+                                                drop_rate_per_sec = env_builder_args.pop("drop_rate_per_sec", 0.0),
+                                                drop_rate_at_goal_per_sec = env_builder_args.pop("drop_rate_at_goal_per_sec", 0.0),
+                                                drop_goal_distance = env_builder_args.pop("drop_goal_distance", 0.05),
+                                                reward_drop_contact_weight = env_builder_args.pop("reward_drop_contact_weight", 0.0),
+                                                reward_drop_release_weight = env_builder_args.pop("reward_drop_release_weight", 0.0),
+                                                drop_release_distance = env_builder_args.pop("drop_release_distance", 0.05),
+                                                reward_drop_object_xyvel_weight = env_builder_args.pop("reward_drop_object_xyvel_weight", 0.0),
+                                                drop_object_speed_scale = env_builder_args.pop("drop_object_speed_scale", 0.1),
                                                 camera_hide_robot = env_builder_args.pop("camera_hide_robot", False),
                                                 obs_camera_model = env_builder_args.pop("obs_camera_model", None),
                                                 obs_camera_crop = env_builder_args.pop("obs_camera_crop", None),

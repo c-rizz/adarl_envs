@@ -11,7 +11,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     import math
     
     mode = args["mode"].lower()
-    step_length_sec = 0.02 if args["robot"] == "spot" else 20/1024  # use multiples of 1/1024 to keep it representable in binary (so we can step precisely)
+    step_length_sec = 20/1024  # use multiples of 1/1024 to keep it representable in binary (so we can step precisely)
     max_steps_per_episode=500 #int(ep_duration_sec/step_length_sec)
 
     algo = args["algorithm"]                                
@@ -73,19 +73,29 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "extrinsics_only_privileged" : False,
         "fail_on_safety" : False,
         "frame_stack_length" : 3,
-        "goal_err_smoothing_halflife_sec" : 0.0, # no smoothing
-        "goal_height_minmax" : {"kyon" : [kyon_height,kyon_height],
-                                "kyon_humanoid" : [humanoid_height,humanoid_height], # standing upright on the rear legs
-                                "go1" : [0.30,0.30],
-                                "centauro" : [0.79,0.79],
-                                }.get(args["robot"].lower(), [0.5,0.5]),
+        "goal_err_smoothing_halflife_sec" : 0.0,
         "goal_resampling_probability_per_sec" : 0.1,
         "goal_speed_minmax" : (0,1.0),
         "goal_yaw_minmax" : (-math.pi, math.pi),
         "goal_yaw_vel_minmax" : (-1.0, 1.0),
         "goal_yaw_vel_zero_ratio" : 0.25,
-        "held_joints_damping" : 10.0,
-        "held_joints_stiffness" : 500.0,
+        "goal_height_minmax" : {"kyon" : [kyon_height,kyon_height],
+                                "kyon_humanoid" : [humanoid_height,humanoid_height], # standing upright on the rear legs
+                                "go1" : [0.30,0.30],
+                                "centauro" : [0.79,0.79],
+                                }.get(args["robot"].lower(), [0.5,0.5]),
+        "held_joints_damping" :   {("centauro","twisting_pelvis_joint"):5.0,
+                                   ("centauro","j_wheel_1"):50.0,
+                                   ("centauro","j_wheel_2"):50.0,
+                                   ("centauro","j_wheel_3"):50.0,
+                                   ("centauro","j_wheel_4"):50.0,
+                                    "default": 500.0},
+        "held_joints_stiffness" : {("centauro","twisting_pelvis_joint"):2000.0,
+                                   ("centauro","j_wheel_1"):0.0,
+                                   ("centauro","j_wheel_2"):0.0,
+                                   ("centauro","j_wheel_3"):0.0,
+                                   ("centauro","j_wheel_4"):0.0,
+                                    "default": 500.0},
         "history_length_action_raw" : 3,
         "history_length_action_smoothed" : 1,
         "impulse_duration_minmax" : [0.1, 2.5],
@@ -119,7 +129,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "pitchnroll_reward_settle_point" : 15*degree2rad, # ~zero reward after this angle
         "playground_style_reward" : False,
         "posref_err_history_length" : 5,
-        "posref_safety_delta_check_dt" : 0.05, # as /xbot/hal/joint_safety/delta_check_dt in xbotcore_kyon_ros2.yaml
+        "posref_safety_delta_check_dt" : 0.5,
         "quiet" : False,
         "randomization_recycle_init_pose" : True,
         "randomized_initial_joint_pose_range" : 0.3,
@@ -205,7 +215,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "terminal_gravity_angle" : terminal_gravity_angle
     }
     video_eval_env_builder_args = copy.deepcopy(env_builder_args)
-    video_eval_env_builder_args.update({        
+    video_eval_env_builder_args.update({
         "enable_rendering" : True,
         "verbose_infos" : True,
         "minimal_infos" : False,
@@ -227,19 +237,6 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         # "th_device" : th.device("cpu",0) # this segfaults
         # "reward_superweight_joint_penalties" : 1.0
     })
-    highpen_video_eval_env_builder_args = copy.deepcopy(video_eval_env_builder_args)
-    highpen_video_eval_env_builder_args.update({
-        "reward_superweight_joint_penalties" : 0.5
-    })
-    # video_stoch_highpen = {
-    #     "name" : "video_stoch_highpen",
-    #     "deterministic" : False,
-    #     "eval_freq_ep" : eval_freq*train_envs,
-    #     "eval_eps" : 10,
-    #     "env_builder_args" : highpen_video_eval_env_builder_args,
-    #     "num_envs" : 10,
-    #     "skip_first_eval": True
-    # }
     eval_conf_video_stoch = {
         "name" : "video_stoch",
         "deterministic" : False,
@@ -356,10 +353,9 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
 
 
     eval_configurations = [  
-                            # video_stoch_highpen,
+                            eval_conf_video_det,
                             eval_conf_video_stoch,
                             # eval_conf_run_1ms,
-                            eval_conf_video_det,
                             # #  eval_conf_feasible,
                             # #  eval_conf_video_feasible,
                             # #  eval_conf_video_jump_feasible

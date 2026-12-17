@@ -161,6 +161,7 @@ def runner_builder(seed,
                                                              simpleposes_link_names = env_builder_args.get("simpleposes_link_names"),
                                                              max_pose_age_sec = env_builder_args.get("simpleposes_max_pose_age_sec", 0.25),
                                                              max_state_age_sec = env_builder_args.get("xbotzmq_max_state_age_sec", 0.25),
+                                                             send_commands = env_builder_args.get("xbotzmq_send_commands", True),
                                                              **sim_scene_args),
                                     vec_size = 1,
                                     th_device = th_device)

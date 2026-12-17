@@ -454,6 +454,11 @@ def grasp_builder_and_args(args : dict[str,Any]):
     if red_cube and (not realworld or obs_cam or not args["obs_object_position_only"]):
         raise ValueError("--object-position-from-red-cube locates the object position in the real camera's images: it "
                          "needs --mode xbot-zmq, --no-obs-cam and --obs-object-position-only")
+    # Absent for the callers that do not offer it (grasp_evaluate.py, grasp_friction_test.py)
+    no_commands = args.get("no_commands", False)
+    if no_commands and (not realworld or args["mjctl_url"] is not None):
+        raise ValueError("--no-commands needs --mode xbot-zmq, without --mjctl-url: the simulator's remote control "
+                         "would still move the robot")
     if realworld:
         if (obs_cam or red_cube) and args["camzmq_url"] is None:
             raise ValueError("--mode xbot-zmq reads the camera, so it needs --camzmq-url, the metadata "
@@ -467,6 +472,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
             "xbotzmq_tcp_service_port" : args["xbotzmq_tcp_service_port"],
             "xbotzmq_tcp_cmd_port" : args["xbotzmq_tcp_cmd_port"],
             "xbotzmq_tcp_state_port" : args["xbotzmq_tcp_state_port"],
+            "xbotzmq_send_commands" : not no_commands,
             "camzmq_url" : args["camzmq_url"],
             "camzmq_camera_names" : {"head_camera" : args["camzmq_camera"]},
             "camzmq_max_frame_age_sec" : args["camzmq_max_frame_age"],
@@ -855,6 +861,7 @@ if __name__ == "__main__":
     ap.add_argument("-zmqsrv", "--xbotzmq-tcp-service-port", default=5557, type=int, help="If in xbot-zmq mode, the TCP service port to connect to")
     ap.add_argument("-zmqcmd", "--xbotzmq-tcp-cmd-port", default=5558, type=int, help="If in xbot-zmq mode, the TCP command port (for sending actions)")
     ap.add_argument("-zmqsta", "--xbotzmq-tcp-state-port", default=5559, type=int, help="If in xbot-zmq mode, the TCP state port (for receiving observations)")
+    ap.add_argument("--no-commands", default=False, action='store_true', help="In xbot-zmq mode, do not send anything that acts on the robot (joint commands, homing move, reference filter): the states, the camera and the policy run as usual. The robot does not follow, so the references drift away from its measured position")
     ap.add_argument("--camzmq-url", default=None, type=str, help="If in xbot-zmq mode, the metadata endpoint of the camzmq publisher, e.g. tcp://<camera-host>:5700")
     ap.add_argument("--camzmq-camera", default="zed", type=str, help="If in xbot-zmq mode, the camzmq name of the camera standing in for the observation camera")
     ap.add_argument("--camzmq-max-frame-age", default=0.25, type=float, help="If in xbot-zmq mode, refuse camera frames older than this many seconds")

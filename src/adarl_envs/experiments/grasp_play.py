@@ -147,6 +147,21 @@ def find_recorder_wrapper(env) -> EnvRunnerRecorderWrapper | None:
 
 
 
+def warm_up_agent(model : RLAgent, observation_space : gym.Space, device : th.device, deterministic : bool, calls : int = 5):
+    """Runs the agent on zero observations, so that its compilation and CUDA graph recording happen now and
+    not at the first steps of the first episode. Does not touch the env."""
+    def zero_obs(space : gym.Space):
+        if isinstance(space, gym.spaces.Dict):
+            return {k : zero_obs(s) for k, s in space.spaces.items()}
+        return th.as_tensor(np.zeros(space.shape, dtype=space.dtype)).unsqueeze(0).to(device)
+    obs_batch = zero_obs(observation_space)
+    t0 = time.monotonic()
+    for _ in range(calls):
+        model.predict_action(obs_batch, deterministic = deterministic, extra_returns={})
+    if device.type == "cuda":
+        th.cuda.synchronize(device)
+    ggLog.info(f"Agent warmed up in {time.monotonic()-t0:.1f}s")
+
 def xbot_mujoco_kyon_grasp_scene() -> dict[str,Any]:
     """The env args of the 'xbot-mujoco' mode: the scene launch_kyon_grasp_mujoco.sh simulates, with the robot, its
     MuJoCo configuration, the world and the cube built from the same sources and with the same arguments as there and
@@ -257,6 +272,12 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "observe_actor_safety_state" : False,
         "action_smoothing_halflife_sec" : 0.0,
         "control_mode" : "position_delta",
+        # As solve_grasp_env: half of get_kyon_args' per-step deltas on the arm (0.05) and legs (0.01), the gripper's unchanged
+        **({"control_mode_position_delta_max" : {"default": 0.025,
+                                                 ("kyon", "dagana_1_clamp_joint"): 0.05,
+                                                 **{("kyon", f"{jn}{i}"): 0.005 for jn in ("hip_roll_", "hip_pitch_", "knee_pitch_")
+                                                                                for i in range(1,5)}}}
+           if args["robot"]=="kyon" else {}),
         "desired_foot_clearance" : 0.05,
         "enable_limits_safety" : True,
         "enable_posref_safety" : True,
@@ -556,6 +577,7 @@ def play(seed, folderName, run_id, args,
                 ggLog.warn(f"Loaded model was trained with different env args: \n{diffs}")
         except Exception as e:
             ggLog.warn(f"Could not compare env args with trained model: {type(e)}: {e}")
+        warm_up_agent(model, env.observation_space, device, deterministic)
     elif control_mode=="fixed":
         model = build_fixed_policy(env = env, device= env_device)
     elif control_mode=="random":

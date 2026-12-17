@@ -94,15 +94,15 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_object_lift_height" :           0.02,
         "reward_joint_stand_position_weight" :  1.0, # only in the blind episodes
         "reward_joint_stand_velocity_weight" :  1.0, # only in the blind episodes
-        "drop_command" :                        True, # the policy is told when to drop the object
+        "drop_command" :                        False, # the policy is told when to drop the object
         "drop_start_probability" :              0.0, # the drop flag is on from the start
         "drop_rate_per_sec" :                   0.0, # the drop flag switches on, per second
-        "drop_rate_at_goal_per_sec" :           1.0, # the same, with the object within drop_goal_distance of its goal
+        "drop_rate_at_goal_per_sec" :           0.0, # the same, with the object within drop_goal_distance of its goal
         "drop_goal_distance" :                  0.05,
-        "reward_drop_contact_weight" :          1.0, # with the drop flag on: penalty while the gripper touches the object
-        "reward_drop_release_weight" :          1.0, # with the drop flag on: the gripper away from the object, maxed at drop_release_distance
+        "reward_drop_contact_weight" :          0.0, # with the drop flag on: penalty while the gripper touches the object
+        "reward_drop_release_weight" :          0.0, # with the drop flag on: the gripper away from the object, maxed at drop_release_distance
         "drop_release_distance" :               0.05,
-        "reward_drop_object_xyvel_weight" :     1.0, # with the drop flag on: penalty on the object's horizontal speed
+        "reward_drop_object_xyvel_weight" :     0.0, # with the drop flag on: penalty on the object's horizontal speed
         "drop_object_speed_scale" :             0.1,
         "gripper_close_distance" :              0.05,
         "reward_height_position_weight" :       2.0,
@@ -122,6 +122,12 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "observe_actor_safety_state" : False,
         "action_smoothing_halflife_sec" : 0.0,
         "control_mode" : "position_delta",
+        # Half of get_kyon_args' per-step deltas on the arm (0.05) and legs (0.01), the gripper's unchanged
+        **({"control_mode_position_delta_max" : {"default": 0.025,
+                                                 ("kyon", "dagana_1_clamp_joint"): 0.05,
+                                                 **{("kyon", f"{jn}{i}"): 0.005 for jn in ("hip_roll_", "hip_pitch_", "knee_pitch_")
+                                                                                for i in range(1,5)}}}
+           if args["robot"]=="kyon" else {}),
         "desired_foot_clearance" : 0.05,
         "enable_limits_safety" : True,
         "enable_posref_safety" : True,

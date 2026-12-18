@@ -39,6 +39,9 @@ import gc
 
 disable_compile = bool(os.environ.get("DISABLE_ENV_TH_COMPILE", False))
 unsafe_realworld_init = False
+realworld_init_input : Callable[[str], str] = input
+"""Asks the real-world episode initialization prompts ('move'/'skip', then 'start') and returns the answer, as
+input(). Scripts may replace it, e.g. to also answer from a gamepad."""
 
 
 JOINT_FILTERS = Enum("JOINT_FILTERS",["ALL_REVOLUTE",
@@ -1999,7 +2002,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
             if unsafe_realworld_init:
                 r = "move"
             else:
-                r = input("Enter 'move' to move the robot or 'skip' to skip the robot pose initialization > ")
+                r = realworld_init_input("Enter 'move' to move the robot or 'skip' to skip the robot pose initialization > ")
             if r == "move":
                 self._realworld_robot_init_move(vec_mask)
             elif r == "skip":
@@ -2014,7 +2017,7 @@ class RobotVecEnv(ControlledVecEnv[BaseVecJointImpedanceAdapter, Observation]):
             if unsafe_realworld_init:
                 r = "start"
             else:
-                r = input("Please ensure the robot is in a suitable pose and type 'start' to start episode > ")
+                r = realworld_init_input("Please ensure the robot is in a suitable pose and type 'start' to start episode > ")
             if r == "start":
                 self._adapter.set_reference_filter(self._current_episode_config.joint_reference_filter_freqs)
                 return

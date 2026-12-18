@@ -34,6 +34,7 @@ import adarl.utils.dbg
 from typing import Any
 from ctypes.util import find_library
 import readline
+import select
 import math
 from rreal.algorithms.hardcoded_policies import FixedPolicy, SinPolicy, RandPolicy
 
@@ -199,6 +200,8 @@ def grasp_builder_and_args(args : dict[str,Any]):
     # Must be the gripper the policy was trained with (solve_grasp_env.py); on xbot, the one the simulator or
     # the robot has (launch_kyon_grasp_mujoco.sh)
     kyon_gripper_type = "revolute" # "revolute"/"parallel", see gripper_type in get_kyon_args
+    # Multiplies the kyon arm and leg per-step deltas below; 2.0 for policies trained with the full deltas (before 20261217-091620)
+    kyon_delta_mult = 1.0
     mode = args["mode"].lower()
     realworld = mode == "xbot-zmq"
     xbot_mujoco = mode == "xbot-mujoco"
@@ -273,9 +276,9 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "action_smoothing_halflife_sec" : 0.0,
         "control_mode" : "position_delta",
         # As solve_grasp_env: half of get_kyon_args' per-step deltas on the arm (0.05) and legs (0.01), the gripper's unchanged
-        **({"control_mode_position_delta_max" : {"default": 0.025,
+        **({"control_mode_position_delta_max" : {"default": 0.025*kyon_delta_mult,
                                                  ("kyon", "dagana_1_clamp_joint"): 0.05,
-                                                 **{("kyon", f"{jn}{i}"): 0.005 for jn in ("hip_roll_", "hip_pitch_", "knee_pitch_")
+                                                 **{("kyon", f"{jn}{i}"): 0.005*kyon_delta_mult for jn in ("hip_roll_", "hip_pitch_", "knee_pitch_")
                                                                                 for i in range(1,5)}}}
            if args["robot"]=="kyon" else {}),
         "desired_foot_clearance" : 0.05,
@@ -459,6 +462,9 @@ def grasp_builder_and_args(args : dict[str,Any]):
     if no_commands and (not realworld or args["mjctl_url"] is not None):
         raise ValueError("--no-commands needs --mode xbot-zmq, without --mjctl-url: the simulator's remote control "
                          "would still move the robot")
+    if args.get("joy_prompts", False) and (not realworld or args["mjctl_url"] is not None):
+        raise ValueError("--joy-prompts needs --mode xbot-zmq, without --mjctl-url: only then are there episode "
+                         "initialization prompts")
     if realworld:
         if (obs_cam or red_cube) and args["camzmq_url"] is None:
             raise ValueError("--mode xbot-zmq reads the camera, so it needs --camzmq-url, the metadata "
@@ -529,6 +535,35 @@ def publish_obs_camera(obs : TensorTree[th.Tensor]) -> int:
     return published
 
 
+def joy_or_keyboard_input(prompt : str, gamepad : "GamepadTeleop", buttons : dict[str, str]) -> str:
+    """Asks like input(), but the gamepad answers too: pressing a button of `buttons` (joyzmq name -> answer) gives
+    its answer. Presses made before the prompt are ignored."""
+    hint = ", ".join(f"{b} {a}" for b, a in buttons.items())
+    print(f"{prompt}[gamepad: {hint}] ", end="", flush=True)
+    gamepad.poll()
+    while True:
+        if select.select([sys.stdin], [], [], 0.05)[0]:
+            return sys.stdin.readline().strip()
+        gamepad.poll()
+        answer = next((a for b, a in buttons.items() if gamepad.pressed_edge(b)), None)
+        if answer is not None:
+            print(f"<gamepad: {answer}>")
+            return answer
+
+
+def joy_realworld_init_buttons(prompt : str) -> dict[str, str]:
+    """The gamepad answers to RobotVecEnv's episode initialization prompts: RS (A) 'start' at the start prompt;
+    RS 'move' and RW (X) 'skip' at the move prompt."""
+    if "'start'" in prompt:
+        return {"RS" : "start"}
+    return {"RS" : "move", "RW" : "skip"}
+
+
+JOY_MENU_BUTTONS = {"RS" : "c", "RE" : "interactive", "lb" : "quit"}
+"""The gamepad answers to the episode menu. 'quit' is on LB, not RN, which also ends the episodes: LB only zooms
+the camera during them, and presses made before the menu are ignored."""
+
+
 
 def play(seed, folderName, run_id, args,
          env_builder : EnvBuilderProtocol,
@@ -551,11 +586,23 @@ def play(seed, folderName, run_id, args,
 
     if args["agent_device"].lower() == "cpu":
         device = th.device("cpu")
+        # Measured on the Jetson (torch 2.14, camera policy): oneDNN takes ~1ms per batch-1 linear layer (26us
+        # without it), and the small convolutions are ~5x faster on 4 threads than on 12. Policy step 27ms -> 7ms.
+        th.backends.mkldnn.enabled = False
+        th.set_num_threads(4)
+        ggLog.info(f"Policy on CPU: oneDNN disabled, torch threads set to {th.get_num_threads()}")
     elif args["agent_device"].lower() == "cuda":
         device = adarl.utils.utils.torch_selectBestGpu()
     else:
         device = th.device(args["agent_device"])
     env_device = env_builder_args["th_device"]
+    gamepad : "GamepadTeleop | None" = None
+    if args.get("joy_prompts", False):
+        from joyzmq import GamepadTeleop  # lazy import: only needed for gamepad control
+        import adarl_envs.env.RobotVecEnv
+        gamepad = GamepadTeleop(connect=args["gamepad_addr"])
+        adarl_envs.env.RobotVecEnv.realworld_init_input = lambda prompt: joy_or_keyboard_input(prompt, gamepad,
+                                                                                              joy_realworld_init_buttons(prompt))
     ggLog.info("Building env...")
 
     env, fps = env_builder( log_folder=log_folder+"/eval",
@@ -602,7 +649,6 @@ def play(seed, folderName, run_id, args,
     durations = []
 
     keyboard_listener : KeyboardListener = None
-    gamepad : "GamepadTeleop | None" = None
 
     t0 = time.monotonic()
     if render:
@@ -619,7 +665,10 @@ def play(seed, folderName, run_id, args,
                             f"  - 'c' to start an episode.\n"
                             f"  - 'interactive' to enter interactive control.\n"
                             f"  - 'quit' to quit:\n")
-                    cmd = input(f" > ")
+                    if args.get("joy_prompts", False):
+                        cmd = joy_or_keyboard_input(f" > ", gamepad, JOY_MENU_BUTTONS)
+                    else:
+                        cmd = input(f" > ")
                     if cmd == "quit":
                         play = False
                         break
@@ -861,6 +910,7 @@ if __name__ == "__main__":
     ap.add_argument("-zmqsrv", "--xbotzmq-tcp-service-port", default=5557, type=int, help="If in xbot-zmq mode, the TCP service port to connect to")
     ap.add_argument("-zmqcmd", "--xbotzmq-tcp-cmd-port", default=5558, type=int, help="If in xbot-zmq mode, the TCP command port (for sending actions)")
     ap.add_argument("-zmqsta", "--xbotzmq-tcp-state-port", default=5559, type=int, help="If in xbot-zmq mode, the TCP state port (for receiving observations)")
+    ap.add_argument("--joy-prompts", default=False, action='store_true', help="In xbot-zmq mode, the prompts can also be answered from the joyzmq gamepad at --gamepad-addr. Episode menu: RS (A) for 'c', RE (B) for 'interactive', LB for 'quit'. Episode initialization: RS for 'move' and then 'start', RW (X) for 'skip'")
     ap.add_argument("--no-commands", default=False, action='store_true', help="In xbot-zmq mode, do not send anything that acts on the robot (joint commands, homing move, reference filter): the states, the camera and the policy run as usual. The robot does not follow, so the references drift away from its measured position")
     ap.add_argument("--camzmq-url", default=None, type=str, help="If in xbot-zmq mode, the metadata endpoint of the camzmq publisher, e.g. tcp://<camera-host>:5700")
     ap.add_argument("--camzmq-camera", default="zed", type=str, help="If in xbot-zmq mode, the camzmq name of the camera standing in for the observation camera")

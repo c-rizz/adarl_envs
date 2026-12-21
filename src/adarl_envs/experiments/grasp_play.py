@@ -535,20 +535,66 @@ def publish_obs_camera(obs : TensorTree[th.Tensor]) -> int:
     return published
 
 
-def joy_or_keyboard_input(prompt : str, gamepad : "GamepadTeleop", buttons : dict[str, str]) -> str:
+def joy_or_keyboard_input(prompt : str, gamepad : "GamepadTeleop", buttons : dict[str, str],
+                          text_pub : "TextPublisher", question : str) -> str:
     """Asks like input(), but the gamepad answers too: pressing a button of `buttons` (joyzmq name -> answer) gives
-    its answer. Presses made before the prompt are ignored."""
+    its answer. Presses made before the prompt are ignored. `question`, with what each button does, and then the
+    answer are published on text_pub, for who holds the gamepad."""
     hint = ", ".join(f"{b} {a}" for b, a in buttons.items())
     print(f"{prompt}[gamepad: {hint}] ", end="", flush=True)
+    message = f"{question}\n" + "\n".join(f"  {pad_button_label(b)}: {JOY_ANSWER_LABELS[a]}" for b, a in buttons.items())
     gamepad.poll()
+    had_subscriber = text_pub.wait_for_subscriber(0.0)
+    text_pub.send(message)
     while True:
-        if select.select([sys.stdin], [], [], 0.05)[0]:
-            return sys.stdin.readline().strip()
+        if select.select([sys.stdin], [], [], 0.03)[0]:
+            answer = sys.stdin.readline().strip()
+            break
         gamepad.poll()
         answer = next((a for b, a in buttons.items() if gamepad.pressed_edge(b)), None)
         if answer is not None:
             print(f"<gamepad: {answer}>")
-            return answer
+            break
+        has_subscriber = text_pub.wait_for_subscriber(0.0)
+        if has_subscriber and not had_subscriber: # it missed the question
+            text_pub.send(message)
+        had_subscriber = has_subscriber
+    text_pub.send(f"\u2192 {answer}")
+    return answer
+
+
+def pad_button_label(button : str) -> str:
+    """The name on the gamepad, as srs-joy-web draws it, of a button given by its joyzmq name: "RS" -> "A"."""
+    from simple_robot_streams.joy.client import FRONT_BUTTONS  # lazy import: only needed for gamepad control
+    return FRONT_BUTTONS.get(button, button).upper()
+
+
+JOY_ANSWER_LABELS = {"c" : "start an episode",
+                     "interactive" : "start an episode, controlling the goal with the gamepad",
+                     "quit" : "quit",
+                     "move" : "move the robot to its initial pose",
+                     "skip" : "leave the robot in its pose",
+                     "start" : "start the episode"}
+"""What each answer to the prompts does, as published for who holds the gamepad."""
+
+
+def joy_realworld_init_question(prompt : str) -> str:
+    """The published form of RobotVecEnv's episode initialization prompts."""
+    if "'start'" in prompt:
+        return "Ensure the robot is in a suitable pose."
+    return "Initialize the robot pose?"
+
+
+def episode_controls_text(interactive : bool, drop_command : bool) -> str:
+    """What is published when an episode starts: the gamepad controls, if it has any."""
+    if not interactive:
+        return "Episode running"
+    return ("Episode running, move the goal:\n"
+            "  left stick: forward/back, left/right\n"
+            "  right stick: up/down\n"
+            "  d-pad, LB/RB: camera\n"
+            f"  {pad_button_label('RN')}: end the episode"
+            + (f"\n  {pad_button_label('RE')}: drop the object" if drop_command else ""))
 
 
 def joy_realworld_init_buttons(prompt : str) -> dict[str, str]:
@@ -597,12 +643,18 @@ def play(seed, folderName, run_id, args,
         device = th.device(args["agent_device"])
     env_device = env_builder_args["th_device"]
     gamepad : "GamepadTeleop | None" = None
+    text_pub : "TextPublisher | None" = None
     if args.get("joy_prompts", False):
         from joyzmq import GamepadTeleop  # lazy import: only needed for gamepad control
+        from simple_robot_streams.text import TextPublisher
         import adarl_envs.env.RobotVecEnv
         gamepad = GamepadTeleop(connect=args["gamepad_addr"])
+        text_pub = TextPublisher(args["prompts_bind"])
+        ggLog.info(f"Publishing the prompts on {text_pub.endpoint}")
         adarl_envs.env.RobotVecEnv.realworld_init_input = lambda prompt: joy_or_keyboard_input(prompt, gamepad,
-                                                                                              joy_realworld_init_buttons(prompt))
+                                                                                              joy_realworld_init_buttons(prompt),
+                                                                                              text_pub,
+                                                                                              joy_realworld_init_question(prompt))
     ggLog.info("Building env...")
 
     env, fps = env_builder( log_folder=log_folder+"/eval",
@@ -666,7 +718,7 @@ def play(seed, folderName, run_id, args,
                             f"  - 'interactive' to enter interactive control.\n"
                             f"  - 'quit' to quit:\n")
                     if args.get("joy_prompts", False):
-                        cmd = joy_or_keyboard_input(f" > ", gamepad, JOY_MENU_BUTTONS)
+                        cmd = joy_or_keyboard_input(f" > ", gamepad, JOY_MENU_BUTTONS, text_pub, "Episode menu")
                     else:
                         cmd = input(f" > ")
                     if cmd == "quit":
@@ -707,6 +759,8 @@ def play(seed, folderName, run_id, args,
 
             obs, info = env.reset(options = options)  #type: ignore
             ggLog.info(f"env resetted")
+            if text_pub is not None:
+                text_pub.send(episode_controls_text(interactive, drop_command))
             done = False
             ep_reward = 0
             step_count = 0
@@ -854,6 +908,8 @@ def play(seed, folderName, run_id, args,
                            + (f" \t cam_frame_age={cam_frame_age*1000:.1f}ms" if cam_frame_age is not None else "")
                            + (f" \t drop={int(base_env.get_drop()[0].item())}"
                               if drop_command and isinstance(base_env, GraspVecEnv) else ""))
+            if text_pub is not None:
+                text_pub.send("Episode ended")
             if step_count>0:
                 rewards.append(th.as_tensor(ep_reward,device="cpu").sum().item())
                 durations.append(th.as_tensor(step_count,device="cpu").item())
@@ -872,6 +928,8 @@ def play(seed, folderName, run_id, args,
             keyboard_listener.close()
         if gamepad is not None:
             gamepad.close()
+        if text_pub is not None:
+            text_pub.close()
     rewards = np.array(rewards)
     durations = np.array(durations)
     tf = time.monotonic()
@@ -910,7 +968,8 @@ if __name__ == "__main__":
     ap.add_argument("-zmqsrv", "--xbotzmq-tcp-service-port", default=5557, type=int, help="If in xbot-zmq mode, the TCP service port to connect to")
     ap.add_argument("-zmqcmd", "--xbotzmq-tcp-cmd-port", default=5558, type=int, help="If in xbot-zmq mode, the TCP command port (for sending actions)")
     ap.add_argument("-zmqsta", "--xbotzmq-tcp-state-port", default=5559, type=int, help="If in xbot-zmq mode, the TCP state port (for receiving observations)")
-    ap.add_argument("--joy-prompts", default=False, action='store_true', help="In xbot-zmq mode, the prompts can also be answered from the joyzmq gamepad at --gamepad-addr. Episode menu: RS (A) for 'c', RE (B) for 'interactive', LB for 'quit'. Episode initialization: RS for 'move' and then 'start', RW (X) for 'skip'")
+    ap.add_argument("--joy-prompts", default=False, action='store_true', help="In xbot-zmq mode, the prompts can also be answered from the joyzmq gamepad at --gamepad-addr. Episode menu: RS (A) for 'c', RE (B) for 'interactive', LB for 'quit'. Episode initialization: RS for 'move' and then 'start', RW (X) for 'skip'. The prompts are also published as text on --prompts-bind")
+    ap.add_argument("--prompts-bind", default="tcp://*:5720", type=str, help="With --joy-prompts, the address the prompts and their answers are published on, to show them next to the gamepad with srs-joy-web --text tcp://<this-host>:5720")
     ap.add_argument("--no-commands", default=False, action='store_true', help="In xbot-zmq mode, do not send anything that acts on the robot (joint commands, homing move, reference filter): the states, the camera and the policy run as usual. The robot does not follow, so the references drift away from its measured position")
     ap.add_argument("--camzmq-url", default=None, type=str, help="If in xbot-zmq mode, the metadata endpoint of the camzmq publisher, e.g. tcp://<camera-host>:5700")
     ap.add_argument("--camzmq-camera", default="zed", type=str, help="If in xbot-zmq mode, the camzmq name of the camera standing in for the observation camera")

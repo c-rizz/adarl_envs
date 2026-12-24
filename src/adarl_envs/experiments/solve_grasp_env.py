@@ -10,6 +10,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     from rreal.feature_extractors.mixed_feature_extractor import MixedFeatureExtractorInitArgs
     from rreal.feature_extractors.stack_vectors_feature_extractor import StackVectorsFeatureExtractorInitArgs
     from adarl_envs.experiments.grasp_builder import grasp_vecenv_builder, runner_builder
+    from adarl_envs.utils.drop_streams_augmentor import DropStreamsAugmentor
     import os
     import math
 
@@ -63,6 +64,20 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     decode_unaltered_camera = "base.camera" in cam_obs_keys
     decode_unaltered_depth = "base.depth" in cam_obs_keys and stereo_degradation_ratio > 0
     use_rnd = True
+    # The policy is told when to drop the object, and the grasp and drop rewards only count, each with its own q value,
+    # with the flag off and on respectively, see DropStreamsAugmentor. "exclude_switch" leaves the transitions in which
+    # the flag switches out of their critics, "edit_next_obs" keeps them, with the flag unchanged in the next
+    # observation. None trains without the drop command.
+    drop_streams = None
+    if drop_streams is not None and algo not in ("sac", "sac_128env"):
+        raise RuntimeError(f"drop_streams is only supported by sac, set it to None to use '{algo}'")
+    drop = drop_streams is not None
+    # One q value for each reward and one for the entropy, instead of a single one for their sum. drop_streams needs it.
+    split_rewards = True
+    if drop and not split_rewards:
+        raise RuntimeError("drop_streams needs split_rewards")
+    if split_rewards and algo not in ("sac", "sac_128env"):
+        raise RuntimeError(f"split_rewards is only supported by sac, turn it off to use '{algo}'")
 
     eval_freq = 5
     r = 1.0
@@ -94,15 +109,16 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_object_lift_height" :           0.02,
         "reward_joint_stand_position_weight" :  1.0, # only in the blind episodes
         "reward_joint_stand_velocity_weight" :  1.0, # only in the blind episodes
-        "drop_command" :                        False, # the policy is told when to drop the object
+        "drop_command" :                        drop, # the policy is told when to drop the object
+        "drop_gates_rewards" :                  not drop, # off: the augmentor selects the rewards that count
         "drop_start_probability" :              0.0, # the drop flag is on from the start
         "drop_rate_per_sec" :                   0.0, # the drop flag switches on, per second
-        "drop_rate_at_goal_per_sec" :           0.0, # the same, with the object within drop_goal_distance of its goal
+        "drop_rate_at_goal_per_sec" :           1.0*drop, # the same, with the object within drop_goal_distance of its goal
         "drop_goal_distance" :                  0.05,
-        "reward_drop_contact_weight" :          0.0, # with the drop flag on: penalty while the gripper touches the object
-        "reward_drop_release_weight" :          0.0, # with the drop flag on: the gripper away from the object, maxed at drop_release_distance
+        "reward_drop_contact_weight" :          1.0*drop, # with the drop flag on: penalty while the gripper touches the object
+        "reward_drop_release_weight" :          1.0*drop, # with the drop flag on: the gripper away from the object, maxed at drop_release_distance
         "drop_release_distance" :               0.05,
-        "reward_drop_object_xyvel_weight" :     0.0, # with the drop flag on: penalty on the object's horizontal speed
+        "reward_drop_object_xyvel_weight" :     1.0*drop, # with the drop flag on: penalty on the object's horizontal speed
         "drop_object_speed_scale" :             0.1,
         "gripper_close_distance" :              0.05,
         "reward_height_position_weight" :       2.0,
@@ -210,7 +226,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "randomization_recycle_init_pose" : True,
         "robot_model" : args["robot"],
         "saturate_jimp_posref_limits" : False,
-        "split_rewards" : True, #if algo=="sac" else False,
+        "split_rewards" : split_rewards,
         "stepLength_sec" : step_length_sec,
         "terminate_on_safety" : False,
         "terminate_on_crash" : True,
@@ -402,6 +418,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                         critic_observation_filter=["privileged.vec"],
                         gamma=0.99,
                         grad_steps=80,
+                        independent_entropy_q=split_rewards, # else the masked rewards would take their share of the entropy with them
                         learning_starts=max_steps_per_episode*max(train_envs*1, 100),
                         log_freq_vstep=max_steps_per_episode,
                         model_th_device = "cuda",
@@ -432,6 +449,9 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                                         encoding_size=None),
                     critic_feature_extractor_name="StackVectorsFeatureExtractor",
                     critic_fe_hparams = StackVectorsFeatureExtractorInitArgs(device=th.device("cuda")),
+                    transition_augmentor_builder = ((lambda observation_space, action_space, reward_space:
+                                                        DropStreamsAugmentor(observation_space, reward_space, drop_streams))
+                                                    if drop else None),
                     use_rnd_exploration=use_rnd
                     )
     elif algo.lower() == "sac_small":

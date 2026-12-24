@@ -11,6 +11,7 @@ from adarl.utils.utils import (LinkState, to_string_tensor, th_quat_rotate, th_q
 from adarl.utils.dbg.dbg_checks import dbg_check_size, dbg_check, dbg_run
 import adarl.utils.utils
 from adarl.utils.vec_state_helper import ThBoxStateHelper, StateNoiseGenerator, unnormalize, normalize
+from adarl.utils.spaces import ThBox
 from adarl.utils.depth_sim import (INVALID_DEPTH, StereoDepthSimParams, stereo_depth_degradation,
                                    resize_depth_masked, stereo_camera_params,
                                    stereo_camera_hfov_degrees)
@@ -337,8 +338,14 @@ class GrapVecEnvInitArgs():
     stays on until the episode ends. While it is on, the object rewards (object pose, gripper pose, gripper close,
     gripper grasp, object lift) are held at their maximum, as when holding the object at its goal, so that being told to
     drop it costs nothing and the policy has no reason to avoid it (drop_rate_at_goal_per_sec makes it depend on the
-    object position), and the drop rewards (reward_drop_*) count. Off, the flag is not observed, and
-    the drop rates and rewards must be zero."""
+    object position), and the drop rewards (reward_drop_*) count; see drop_gates_rewards to disable this. Off, the flag
+    is not observed, and the drop rates and rewards must be zero."""
+    drop_gates_rewards : bool = True
+    """Whether the drop flag changes the object and drop rewards as drop_command describes. Off, all of them are always
+    computed as they are, whatever the flag, and choosing which ones count is left to the training (see
+    DropStreamsAugmentor)."""
+    split_rewards : bool = False
+    """Give each enabled reward separately, as a reward vector labelled with their names, instead of their sum."""
     drop_start_probability : float = 0.0
     """Probability that the drop flag is already on when an episode starts."""
     drop_rate_per_sec : float = 0.0
@@ -749,7 +756,7 @@ class GraspVecEnv(RobotVecEnv):
                         table_link = ("table","cube"),
                         use_head_cam_as_ui_camera = False,
                         use_external_head_camera = False,
-                        split_rewards = False,
+                        split_rewards = grasp_init_args.split_rewards,
                         gripper_link_transforms = gripper_link_transforms,
                         show_gripper_marker = True, # spawn a small cube and place it at the computed gripper pose when rendering
                         show_goal_marker = True, # spawn a small cube and place it at the object goal pose when rendering
@@ -797,6 +804,11 @@ class GraspVecEnv(RobotVecEnv):
         )
         self._sub_rewards_enabled = {k:v for k,v in dataclasses.asdict(self._sub_rewards_weights2).items() if v!=0.0}
         self._sub_rewards_enabled_weights_th = self._thtens([v for v in self._sub_rewards_enabled.values()])
+        if self._grasping_conf.split_rewards:
+            robot_init_args.single_reward_space = ThBox(low=float("-inf"), high=float("+inf"),
+                                                        shape=(len(self._sub_rewards_enabled),),
+                                                        torch_device=th_device,
+                                                        labels=np.array(list(self._sub_rewards_enabled), dtype=object))
         if robot_init_args.just_health_reward:
             rews_num = len(self._sub_rewards_enabled)
             self._fixed_sub_rewards = {k:self._thones((num_envs,))/rews_num for k in self._sub_rewards_enabled}
@@ -2348,14 +2360,17 @@ class GraspVecEnv(RobotVecEnv):
         # ---- Dropping the object, see drop_command ----
         grasp_init_args = self._grasping_conf.grasping_init_args
         if grasp_init_args.drop_command:
-            drop = state[self.STATE_DROP][:,0,self.DROP.DROP,0]
-            hold = 1-drop
-            # Held at their maximum of 1 while dropping, see drop_command
-            reward_object_pose = reward_object_pose*hold + drop
-            reward_gripper_pose = reward_gripper_pose*hold + drop
-            reward_gripper_close = reward_gripper_close*hold + drop
-            reward_gripper_grasp = reward_gripper_grasp*hold + drop
-            reward_object_lift = reward_object_lift*hold + drop
+            if grasp_init_args.drop_gates_rewards:
+                drop = state[self.STATE_DROP][:,0,self.DROP.DROP,0]
+                hold = 1-drop
+                # Held at their maximum of 1 while dropping, see drop_command
+                reward_object_pose = reward_object_pose*hold + drop
+                reward_gripper_pose = reward_gripper_pose*hold + drop
+                reward_gripper_close = reward_gripper_close*hold + drop
+                reward_gripper_grasp = reward_gripper_grasp*hold + drop
+                reward_object_lift = reward_object_lift*hold + drop
+            else:
+                drop = th.ones_like(reward_object_lift)
             object_contact = state[self.STATE_GRIPPER][:,0,self.GRIPPER.OBJECT_CONTACT].amax(dim=1)
             reward_drop_contact = -object_contact*drop
             reward_drop_release = (obj2hand_dist_raw/grasp_init_args.drop_release_distance).clamp(0.0, 1.0)*drop

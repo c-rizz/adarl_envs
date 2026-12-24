@@ -30,7 +30,14 @@ REWARD_WEIGHTS = {
     "reward_yaw_vel_track_weight" :         1.0,
     "reward_feet_linvel_weight" :           1.0,
     "reward_safety_weight" :                1.0,
-    # the reset state, which the tests edit, without the drop command: the tests that need it set it
+    # the drop command, with the rewards gated by its flag
+    "drop_command" :                        True,
+    "drop_gates_rewards" :                  True,
+    "split_rewards" :                       False,
+    "reward_drop_contact_weight" :          1.0,
+    "reward_drop_release_weight" :          1.0,
+    "reward_drop_object_xyvel_weight" :     1.0,
+    # the reset state, which the tests edit, without the drop flag: the tests that need it set it
     "drop_start_probability" :              0.0,
     "drop_rate_per_sec" :                   0.0,
     "drop_rate_at_goal_per_sec" :           0.0,

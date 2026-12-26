@@ -95,7 +95,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                                                                                         "wrist_pitch_", "wrist_yaw_"]}},
         "reward_joint_position_limit_weight" :  0.0,
         "reward_joint_position_weight" :        4.0,
-        "reward_object_pose_weight" :           2.0,
+        "reward_object_pose_weight" :           2.8,
         "reward_object_pose_gate" :             "lift", # the object pose only counts with the object lifted ("hand": in the gripper)
         "reward_object_pose_gate_distance" :    0.05, # scale of the "hand" gate
         "reward_gripper_pose_weight" :          1.0,
@@ -112,7 +112,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "drop_command" :                        drop, # the policy is told when to drop the object
         "drop_gates_rewards" :                  not drop, # off: the augmentor selects the rewards that count
         "drop_start_probability" :              0.0, # the drop flag is on from the start
-        "drop_rate_per_sec" :                   0.0, # the drop flag switches on, per second
+        "drop_rate_per_sec" :                   0.0135*drop, # the drop flag switches on, per second: in about 1 episode in 10 (7.8 s) away from the goal
         "drop_rate_at_goal_per_sec" :           1.0*drop, # the same, with the object within drop_goal_distance of its goal
         "drop_goal_distance" :                  0.05,
         "reward_drop_contact_weight" :          1.0*drop, # with the drop flag on: penalty while the gripper touches the object
@@ -421,6 +421,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
                         independent_entropy_q=split_rewards, # else the masked rewards would take their share of the entropy with them
                         learning_starts=max_steps_per_episode*max(train_envs*1, 100),
                         log_freq_vstep=max_steps_per_episode,
+                        min_q_of_sum=split_rewards, # as pessimistic as a single q value for the sum of the rewards
                         model_th_device = "cuda",
                         parallel_envs=train_envs,
                         policy_arch=[256,256],

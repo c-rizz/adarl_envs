@@ -330,9 +330,9 @@ class TestDrop:
             env.set_drop(False)
 
 
-class TestSuccess:
-    """ep_min_obj2goal_dist is the smallest object-goal distance of the episode so far, success is 1 once it gets
-    below success_goal_distance, and both restart with each episode."""
+class TestGoalReached:
+    """ep_min_obj2goal_dist is the smallest object-goal distance of the episode so far, ep_goal_reached is 1 once it
+    gets below success_goal_distance, and both restart with each episode."""
 
     def _stats_after(self, grasp, step_count : int, obj2goal : float):
         env = grasp.env
@@ -344,9 +344,9 @@ class TestSuccess:
         state[env.STATE_INTERNAL][:, 0, field_index(env, env.STATE_INTERNAL, env.INTERNAL_FIELDS.STEP_COUNT)] = step_count
         env._update_stats(state)
         infos = env.get_infos(state)
-        return float(infos["ep_min_obj2goal_dist"][0]), float(infos["success"][0])
+        return float(infos["ep_min_obj2goal_dist"][0]), float(infos["ep_goal_reached"][0])
 
-    def test_min_distance_and_success_over_an_episode(self, grasp):
+    def test_min_distance_and_goal_reached_over_an_episode(self, grasp):
         env = grasp.env
         success_distance = env._grasping_conf.grasping_init_args.success_goal_distance
         saved = {k: v.clone() for k, v in env._stats.items()}
@@ -359,3 +359,67 @@ class TestSuccess:
             assert self._stats_after(grasp, 0, 0.3) == (pytest.approx(0.3), 0.0)
         finally:
             env._stats = saved
+
+
+class TestSuccess:
+    """The success info is 1 with the object at its goal while the drop flag is off, and on the ground while it is on."""
+
+    def _success(self, grasp, at_goal : bool, on_ground : bool, drop : float) -> float:
+        env = grasp.env
+        args = env._grasping_conf.grasping_init_args
+        state = grasp.fresh_state()
+        poses = state[env.STATE_GRASPING]
+        obj = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.OBJECT_POSE)
+        goal = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.GOAL_POSE)
+        obj2goal = (0.5 if at_goal else 2.0)*args.success_goal_distance
+        poses[:, 0, obj, :3] = poses[:, 0, goal, :3] + th.tensor([obj2goal, 0.0, 0.0])
+        lift = 0.0 if on_ground else 2*args.on_ground_max_lift
+        state[env.STATE_OBJECT_LIFT][:, 0, field_index(env, env.STATE_OBJECT_LIFT, env.OBJECT_LIFT.LIFT)] = lift
+        state[env.STATE_DROP][:, 0, field_index(env, env.STATE_DROP, env.DROP.DROP)] = drop
+        infos = env.get_infos(state)
+        assert infos["success"].shape == (env.num_envs,)
+        return float(infos["success"][0])
+
+    @pytest.mark.parametrize("at_goal", [False, True])
+    @pytest.mark.parametrize("on_ground", [False, True])
+    def test_goal_with_the_flag_off_and_ground_with_it_on(self, grasp, at_goal, on_ground):
+        assert self._success(grasp, at_goal, on_ground, drop=0.0) == float(at_goal)
+        assert self._success(grasp, at_goal, on_ground, drop=1.0) == float(on_ground)
+
+    def test_without_the_drop_command_only_the_goal_counts(self, grasp):
+        env = grasp.env
+        args = env._grasping_conf.grasping_init_args
+        try:
+            env._grasping_conf.grasping_init_args = dataclasses.replace(args, drop_command=False)
+            assert self._success(grasp, at_goal=True, on_ground=False, drop=1.0) == 1.0
+            assert self._success(grasp, at_goal=False, on_ground=True, drop=1.0) == 0.0
+        finally:
+            env._grasping_conf.grasping_init_args = args
+
+
+class TestDropCorrect:
+    """The drop_correct info is 1 with the object on the ground while the drop flag is on, and off it while it is off."""
+
+    def _drop_correct(self, grasp, lift : float, drop : float) -> float:
+        env = grasp.env
+        state = grasp.fresh_state()
+        state[env.STATE_OBJECT_LIFT][:, 0, field_index(env, env.STATE_OBJECT_LIFT, env.OBJECT_LIFT.LIFT)] = lift
+        state[env.STATE_DROP][:, 0, field_index(env, env.STATE_DROP, env.DROP.DROP)] = drop
+        infos = env.get_infos(state)
+        assert infos["drop_correct"].shape == (env.num_envs,)
+        return float(infos["drop_correct"][0])
+
+    @pytest.mark.parametrize("lifted, drop, expected", [(False, 1.0, 1.0), (True, 1.0, 0.0), (False, 0.0, 0.0), (True, 0.0, 1.0)])
+    def test_follows_the_flag_and_the_height(self, grasp, lifted, drop, expected):
+        max_lift = grasp.env._grasping_conf.grasping_init_args.on_ground_max_lift
+        assert self._drop_correct(grasp, 2*max_lift if lifted else 0.0, drop) == expected
+
+    def test_without_the_drop_command_the_flag_counts_as_off(self, grasp):
+        env = grasp.env
+        args = env._grasping_conf.grasping_init_args
+        try:
+            env._grasping_conf.grasping_init_args = dataclasses.replace(args, drop_command=False)
+            assert self._drop_correct(grasp, 2*args.on_ground_max_lift, 1.0) == 1.0
+            assert self._drop_correct(grasp, 0.0, 1.0) == 0.0
+        finally:
+            env._grasping_conf.grasping_init_args = args

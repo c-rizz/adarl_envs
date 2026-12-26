@@ -356,8 +356,13 @@ class GrapVecEnvInitArgs():
     drop_goal_distance : float = 0.05
     """Object-goal distance, in meters, within which drop_rate_at_goal_per_sec applies."""
     success_goal_distance : float = 0.05
-    """Object-goal distance, in meters, within which the object counts as brought to its goal: the success info
-    is 1 once ep_min_obj2goal_dist gets below it."""
+    """Object-goal distance, in meters, within which the object counts as being at its goal. The success info is 1
+    while it is there with the drop flag off, and while it lies on its surface (see on_ground_max_lift) with the flag
+    on. The ep_goal_reached info is 1 once ep_min_obj2goal_dist gets below this distance, whatever the flag."""
+    on_ground_max_lift : float = 0.01
+    """Lift, in meters (see reward_object_lift_weight), up to which the object counts as lying on its surface: the
+    drop_correct info is 1 while it does with the drop flag on, and while it does not with the flag off. Without
+    drop_command the flag counts as off."""
     reward_drop_contact_weight : float = 0.0
     """Penalty, while the drop flag is on, for the gripper touching the object: -1 while any gripper link does."""
     reward_drop_release_weight : float = 0.0
@@ -1019,7 +1024,7 @@ class GraspVecEnv(RobotVecEnv):
         self._stats["ep_avg_obj_z"] = self._thzeros((self._configuration.vec_size,))
         self._stats["ep_obj_in_view"] = self._thzeros((self._configuration.vec_size,))
         self._stats["ep_min_obj2goal_dist"] = self._thzeros((self._configuration.vec_size,))
-        self._stats["success"] = self._thzeros((self._configuration.vec_size,))
+        self._stats["ep_goal_reached"] = self._thzeros((self._configuration.vec_size,))
 
     @override
     def _build(self):
@@ -2313,7 +2318,7 @@ class GraspVecEnv(RobotVecEnv):
         reward_object_pose = double_bell_reward(obj2goal_dist,
                                                  bell_width_a=0.6,
                                                  bell_width_b=0.1,
-                                                 bell_b_weight=0.8)
+                                                 bell_b_weight=0.57) # enough of the wide bell to pull the object in from 10-30 cm
         object_pose_gate = self._grasping_conf.grasping_init_args.reward_object_pose_gate
         if object_pose_gate == "hand":
             reward_object_pose = reward_object_pose*(1-th.tanh(obj2hand_dist/self._grasping_conf.grasping_init_args.reward_object_pose_gate_distance))
@@ -2528,8 +2533,8 @@ class GraspVecEnv(RobotVecEnv):
         obj2goal_dist = th.linalg.norm(obj_pose[:,:3]-goal_pose[:,:3], dim = -1)
         self._stats["ep_min_obj2goal_dist"] = th.minimum(self._stats["ep_min_obj2goal_dist"], obj2goal_dist)
         masked_assign(self._stats["ep_min_obj2goal_dist"], starting_eps, obj2goal_dist)
-        self._stats["success"] = (self._stats["ep_min_obj2goal_dist"]
-                                  < self._grasping_conf.grasping_init_args.success_goal_distance).to(obj2goal_dist.dtype)
+        self._stats["ep_goal_reached"] = (self._stats["ep_min_obj2goal_dist"]
+                                          < self._grasping_conf.grasping_init_args.success_goal_distance).to(obj2goal_dist.dtype)
 
         if (self._grasping_conf.grasping_init_args.object_position_needs_view
                 or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
@@ -2580,7 +2585,17 @@ class GraspVecEnv(RobotVecEnv):
         i["obj2goal_dist"] = obj2goal_dist
         i["ep_avg_obj_z"] = self._stats["ep_avg_obj_z"] # reported also with minimal_infos, which leaves the stats out
         i["ep_min_obj2goal_dist"] = self._stats["ep_min_obj2goal_dist"]
-        i["success"] = self._stats["success"]
+        i["ep_goal_reached"] = self._stats["ep_goal_reached"]
+        # Whether the object is where the drop flag wants it, see success_goal_distance and on_ground_max_lift
+        at_goal = obj2goal_dist < self._grasping_conf.grasping_init_args.success_goal_distance
+        on_ground = (state[self.STATE_OBJECT_LIFT][:,0,self.OBJECT_LIFT.LIFT,0]
+                     <= self._grasping_conf.grasping_init_args.on_ground_max_lift)
+        if self._grasping_conf.grasping_init_args.drop_command:
+            told_to_drop = state[self.STATE_DROP][:,0,self.DROP.DROP,0] > 0.5
+        else:
+            told_to_drop = th.zeros_like(on_ground)
+        i["success"] = th.where(told_to_drop, on_ground, at_goal).to(obj2goal_dist.dtype)
+        i["drop_correct"] = (on_ground == told_to_drop).to(obj2goal_dist.dtype)
         if (self._grasping_conf.grasping_init_args.object_position_needs_view
                 or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
             i["ep_obj_in_view"] = self._stats["ep_obj_in_view"]

@@ -16,6 +16,7 @@ import torch as th
 if importlib.util.find_spec("mujoco") is None:
     pytest.skip("mujoco is not installed", allow_module_level=True)
 from _env_builders import build_grasp_env, field_index, sub_rewards
+from adarl.utils.vec_state_helper import observation_columns
 
 pytestmark = [pytest.mark.mujoco, pytest.mark.slow]
 
@@ -423,3 +424,41 @@ class TestDropCorrect:
             assert self._drop_correct(grasp, 0.0, 1.0) == 0.0
         finally:
             env._grasping_conf.grasping_init_args = args
+
+
+class TestObjectPositionHistory:
+    """The base group observes object_position_history_length steps of the object position, the current one first."""
+
+    def _observed(self, env, state):
+        """The object position steps in the base observation, in meters."""
+        columns = observation_columns(env.single_observation_space, env.STATE_VIEWED_OBJECT, env.VIEWED_OBJECT.POS)
+        assert list(columns) == ["base.vec"], "only the base group observes it"
+        obs = env._state_helper.observe(state)["base.vec"]
+        return obs[0, columns["base.vec"]].view(-1, 3)*10 # normalized from [-10, 10] to [-1, 1]
+
+    def test_past_positions_shift_back_and_keep_their_noise(self, grasp):
+        env = grasp.env
+        history = env._grasping_conf.grasping_init_args.object_position_history_length
+        assert history > 1
+        state = grasp.fresh_state()
+        noise_name = env.STATE_VIEWED_OBJECT+"_noise_base"
+        substate_names = (env.STATE_VIEWED_OBJECT, noise_name)
+        before = self._observed(env, state)
+        assert before.shape == (history, 3)
+        new_pos = th.tensor([[0.5, -0.2, 0.1]], dtype=state[env.STATE_VIEWED_OBJECT].dtype)
+        helper = env._state_helper.sub_helpers[env.STATE_VIEWED_OBJECT]
+        state[env.STATE_VIEWED_OBJECT] = helper.update({env.VIEWED_OBJECT.POS : new_pos}, state[env.STATE_VIEWED_OBJECT])
+        state[noise_name] = env._state_helper._all_noise_generators[noise_name].update(state[noise_name])
+        after = self._observed(env, state)
+        assert all(state[n].shape[1] == history for n in substate_names)
+        assert th.allclose(after[1:], before[:-1], atol=1e-5)
+        assert th.allclose(after[0], new_pos[0], atol=0.05) # the noise is of a few mm
+
+    def test_history_of_one_keeps_the_labels_of_the_older_policies(self, tmp_path):
+        """SAC refuses to load a model whose observation labels differ from the environment's."""
+        env = build_grasp_env(str(tmp_path), {**REWARD_WEIGHTS, "object_position_history_length" : 1}).env
+        assert observation_columns(env.single_observation_space, env.STATE_VIEWED_OBJECT) == {}
+        columns = observation_columns(env.single_observation_space, env.STATE_GRASPING_OBS, env.GRASPING_OBS.VIEWED_OBJECT_POS)
+        assert list(columns) == ["base.vec"]
+        labels = [str(env.single_observation_space.spaces["base.vec"].labels[c]) for c in columns["base.vec"]]
+        assert labels == [f"grasp_obs.[0,VIEWED_OBJECT_POS,{i}]" for i in range(3)]

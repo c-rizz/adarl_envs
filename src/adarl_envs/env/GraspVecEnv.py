@@ -97,6 +97,10 @@ class GrapVecEnvInitArgs():
     """Observe the object position only, without its orientation (the privileged group keeps both), as the
     VIEWED_OBJECT_POS field: the true position, or the last seen one with object_position_needs_view.
     Mutually exclusive with observe_object_pose."""
+    object_position_history_length : int = 1
+    """Steps of the object position observe_object_position observes, the current one first: 1 gives only the current
+    one. Each is relative to the main body at its own step, and keeps the noise it was observed with. After a reset
+    all of them hold the first position."""
     noise_object_pos_ep_mustd_step_std : tuple[float, float, float] = (0.0, 0.0, 0.0)
     """Error added to the object position observe_object_pose and observe_object_position observe, in meters, as
     a camera-based estimate of it would have: each episode draws an offset per axis with the given mean and
@@ -454,6 +458,7 @@ def _fov_deg(full_hfov_deg : float, extent_px : int, render_width_px : int) -> f
 class GraspVecEnv(RobotVecEnv):
     STATE_GRASPING = "grasp"
     STATE_GRASPING_OBS = "grasp_obs"
+    STATE_VIEWED_OBJECT = "viewed_object"
     STATE_GRASPING_VELOCITIES = "grasp_velocities"
     STATE_FEET = "feet"
     STATE_GRIPPER = "gripper"
@@ -605,6 +610,9 @@ class GraspVecEnv(RobotVecEnv):
                                     "GRIPPER_ROT_Y",
                                     "VIEWED_OBJECT_POS" # the object position observe_object_position observes: as last seen by the head camera with object_position_needs_view, else the true one
                                     ], start=0)
+    # VIEWED_OBJECT_POS with its history, observed instead of it with object_position_history_length > 1: the history
+    # length is the same for a whole substate, and the rest of GRASPING_OBS has none.
+    VIEWED_OBJECT = IntEnum("VIEWED_OBJECT", ["POS"], start=0)
     GRASPING_VELOCITIES = IntEnum(  "GRASPING_VELOCITIES", [
                                     "OBJECT_LINVEL",
                                     "OBJECT_ANGVEL",
@@ -1162,6 +1170,8 @@ class GraspVecEnv(RobotVecEnv):
         if init_args.observe_object_pose and init_args.observe_object_position:
             raise ValueError("observe_object_pose and observe_object_position are mutually exclusive: the first "
                              "observes the object position and orientation, the second the position only")
+        if init_args.object_position_history_length < 1:
+            raise ValueError(f"object_position_history_length must be at least 1, got {init_args.object_position_history_length}")
         if not self._object_pose_from_adapter:
             if ((init_args.observe_object_pose or init_args.observe_object_position or init_args.observe_initial_object_pose)
                     and not init_args.allow_object_pose_placeholder):
@@ -1217,7 +1227,10 @@ class GraspVecEnv(RobotVecEnv):
             base_observable_fields += [ self.GRASPING_OBS.OBJECT_POS,
                                         self.GRASPING_OBS.OBJECT_ROT_X,
                                         self.GRASPING_OBS.OBJECT_ROT_Y]
-        elif self._grasping_conf.grasping_init_args.observe_object_position:
+        # Without history the object position stays in STATE_GRASPING_OBS, so that the observation has the labels of
+        # the policies trained before the history was added: SAC refuses to load a model with different ones.
+        self._viewed_object_history = init_args.observe_object_position and init_args.object_position_history_length > 1
+        if init_args.observe_object_position and not self._viewed_object_history:
             base_observable_fields += [ self.GRASPING_OBS.VIEWED_OBJECT_POS]
         if self._grasping_conf.grasping_init_args.observe_initial_object_pose:
             base_observable_fields += [ self.GRASPING_OBS.INITIAL_OBJ_POS,
@@ -1244,28 +1257,59 @@ class GraspVecEnv(RobotVecEnv):
                                                             observable_subfields=None),
                                                             })
         object_pos_noise = self._grasping_conf.grasping_init_args.noise_object_pos_ep_mustd_step_std
-        grasping_obs_base_noise = None
-        observed_pos_field = (self.GRASPING_OBS.OBJECT_POS if self._grasping_conf.grasping_init_args.observe_object_pose
-                              else self.GRASPING_OBS.VIEWED_OBJECT_POS)
-        if observed_pos_field in base_observable_fields and any(v != 0 for v in object_pos_noise):
-            grasping_obs_fields = [f for f in self.GRASPING_OBS]
-            object_pos_idx = grasping_obs_fields.index(observed_pos_field)
+        def _object_pos_noise_generator(state_helper : ThBoxStateHelper, fields : list, pos_field) -> StateNoiseGenerator | None:
+            """The noise of the observed object position, on the pos_field of a substate with the given fields."""
+            if all(v == 0 for v in object_pos_noise):
+                return None
+            object_pos_idx = fields.index(pos_field)
             # The generator's noise is normalized by dividing it by the field's range, while the observation is
             # normalized to the normalization range: scaling by that range's width makes the noise in meters.
-            norm_min, norm_max = grasping_obs_state_helper._normalization_range
+            norm_min, norm_max = state_helper._normalization_range
             noise_scale = norm_max - norm_min
-            ep_mustd = th.zeros((2, len(grasping_obs_fields), 3))
+            ep_mustd = th.zeros((2, len(fields), 3))
             ep_mustd[0, object_pos_idx] = object_pos_noise[0]*noise_scale
             ep_mustd[1, object_pos_idx] = object_pos_noise[1]*noise_scale
-            step_std = th.zeros((len(grasping_obs_fields), 3))
+            step_std = th.zeros((len(fields), 3))
             step_std[object_pos_idx] = object_pos_noise[2]*noise_scale
-            grasping_obs_base_noise = StateNoiseGenerator(grasping_obs_state_helper, self._rng,
-                                                          episode_mu_std=ep_mustd, step_std=step_std,
-                                                          dtype=self._obs_dtype, device=self._th_device)
+            return StateNoiseGenerator(state_helper, self._rng,
+                                       episode_mu_std=ep_mustd, step_std=step_std,
+                                       dtype=self._obs_dtype, device=self._th_device)
+        observed_pos_field = (self.GRASPING_OBS.OBJECT_POS if init_args.observe_object_pose
+                              else self.GRASPING_OBS.VIEWED_OBJECT_POS)
+        grasping_obs_base_noise = (_object_pos_noise_generator(grasping_obs_state_helper, [f for f in self.GRASPING_OBS],
+                                                               observed_pos_field)
+                                   if observed_pos_field in base_observable_fields else None)
         self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_GRASPING_OBS,
                                                             grasping_obs_state_helper,
                                                         obs_defs={"base":{"observable":True,"concatenate":True,"noise":grasping_obs_base_noise},
                                                                   "privileged":{"observable":True,"concatenate":True,"noise":None}})
+
+        if self._viewed_object_history:
+            viewed_object_state_helper = ThBoxStateHelper( field_names=[e for e in self.VIEWED_OBJECT],
+                                                        dtype=self._obs_dtype,
+                                                        th_device=self._th_device,
+                                                        field_size=(3,),
+                                                        fields_minmax={self.VIEWED_OBJECT.POS : [-10, 10]},
+                                                        vec_size=adapter.vec_size(),
+                                                        history_length=init_args.object_position_history_length,
+                                                        observation_definitions={
+                                                            "base": ThBoxStateHelper.SimpleObsDef(
+                                                                obs_history_length=init_args.object_position_history_length,
+                                                                observable_fields=None,
+                                                                observable_subfields=None),
+                                                            # Not observed: the privileged group has the true object position
+                                                            "privileged": ThBoxStateHelper.SimpleObsDef(
+                                                                obs_history_length=1,
+                                                                observable_fields=None,
+                                                                observable_subfields=None),
+                                                                })
+            viewed_object_base_noise = _object_pos_noise_generator(viewed_object_state_helper, [f for f in self.VIEWED_OBJECT],
+                                                                   self.VIEWED_OBJECT.POS)
+            self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_VIEWED_OBJECT,
+                                                                 viewed_object_state_helper,
+                                                                 obs_defs={
+                                                                    "base":{"observable":True,"concatenate":True,"noise":viewed_object_base_noise},
+                                                                    "privileged":{"observable":False,"concatenate":False,"noise":None}})
 
         # The gripper velocities are not in the base group: only a simulation can report them, on a real
         # robot they are zero, as _get_adapter_data_raw does not have them.
@@ -2144,6 +2188,8 @@ class GraspVecEnv(RobotVecEnv):
                                                    self.GRASPING_OBS.GRIPPER_ROT_X     : gripper_rot_x,
                                                    self.GRASPING_OBS.GRIPPER_ROT_Y     : gripper_rot_y,
                                                    self.GRASPING_OBS.VIEWED_OBJECT_POS : viewed_object_pos.expand(self.num_envs,3)}
+        if self._viewed_object_history:
+            new_inst_state[self.STATE_VIEWED_OBJECT] = {self.VIEWED_OBJECT.POS : viewed_object_pos.expand(self.num_envs,3)}
         if body_state_13 is None:
             gripper_points_body = gripper_points # already body-relative, as the gripper pose
         else:

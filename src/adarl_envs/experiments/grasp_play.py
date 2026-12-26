@@ -202,6 +202,9 @@ def grasp_builder_and_args(args : dict[str,Any]):
     kyon_gripper_type = "revolute" # "revolute"/"parallel", see gripper_type in get_kyon_args
     # Multiplies the kyon arm and leg per-step deltas below; 2.0 for policies trained with the full deltas (before 20261217-091620)
     kyon_delta_mult = 1.0
+    # Steps of the object position observed with --obs-object-position-only, must be the policy's object_position_history_length
+    # in solve_grasp_env.py; 1 for policies trained without it (up to 20261226-104521)
+    object_position_history_length = 1
     mode = args["mode"].lower()
     realworld = mode == "xbot-zmq"
     xbot_mujoco = mode == "xbot-mujoco"
@@ -257,6 +260,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "observe_camera" : obs_cam,
         "observe_object_pose" : not obs_cam and not args["obs_object_position_only"],
         "observe_object_position" : not obs_cam and args["obs_object_position_only"],
+        "object_position_history_length" : object_position_history_length,
         "observe_initial_object_pose" : False,
         # On the robot the object pose is not known: without the camera the policy observes the placeholder
         "allow_object_pose_placeholder" : not obs_cam,

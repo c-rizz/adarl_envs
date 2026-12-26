@@ -4,6 +4,8 @@ from typing import Literal, Mapping
 
 import torch as th
 
+from adarl.utils.vec_state_helper import observation_columns
+from adarl_envs.env.GraspVecEnv import GraspVecEnv
 from rreal.algorithms.sac import AugmentedTransitions, DictObs
 
 
@@ -25,7 +27,6 @@ class DropStreamsAugmentor:
 
     GRASP_REWARDS = ("object_pose", "gripper_pose", "gripper_close", "gripper_grasp", "object_lift")
     DROP_REWARDS = ("drop_contact", "drop_release", "drop_object_xyvel")
-    DROP_LABEL_PREFIX = "drop." # GraspVecEnv.STATE_DROP, as the state helper names it in the concatenated observations
 
     def __init__(self, observation_space, reward_space, mode : Literal["exclude_switch", "edit_next_obs"]):
         if mode not in ("exclude_switch", "edit_next_obs"):
@@ -36,15 +37,11 @@ class DropStreamsAugmentor:
             if not any(n in group for n in self._reward_names):
                 raise ValueError(f"None of {group} is in the reward space, which has {self._reward_names}: are the rewards split?")
         self._flag_columns : dict[str, int] = {}
-        for key, space in observation_space.spaces.items():
-            labels = getattr(space, "labels", None)
-            if labels is None or len(space.shape) != 1:
-                continue # e.g. the images
-            columns = [i for i, l in enumerate(labels) if str(l).startswith(self.DROP_LABEL_PREFIX)]
+        for key, columns in observation_columns(observation_space, GraspVecEnv.STATE_DROP, GraspVecEnv.DROP.DROP).items():
             if len(columns) > 1:
-                raise ValueError(f"Expected one drop flag in observation '{key}', got {[labels[c] for c in columns]}")
-            if len(columns) == 1:
-                self._flag_columns[key] = columns[0]
+                raise ValueError(f"Expected one drop flag in observation '{key}', got "
+                                 f"{[observation_space.spaces[key].labels[c] for c in columns]}")
+            self._flag_columns[key] = columns[0]
         if len(self._flag_columns) == 0:
             raise ValueError(f"No drop flag in the observations {list(observation_space.spaces)}")
         self._is_grasp = th.as_tensor([n in self.GRASP_REWARDS for n in self._reward_names])

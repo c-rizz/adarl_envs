@@ -5,7 +5,7 @@ from typing import Literal, Mapping
 import torch as th
 
 from adarl.utils.vec_state_helper import observation_columns
-from adarl_envs.env.GraspVecEnv import GraspVecEnv
+from adarl_envs.env.grasp.GraspVecEnv import GraspVecEnv
 from rreal.algorithms.sac import AugmentedTransitions, DictObs
 
 

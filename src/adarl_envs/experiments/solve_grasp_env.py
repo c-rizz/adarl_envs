@@ -10,7 +10,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
     from rreal.feature_extractors.mixed_feature_extractor import MixedFeatureExtractorInitArgs
     from rreal.feature_extractors.stack_vectors_feature_extractor import StackVectorsFeatureExtractorInitArgs
     from adarl_envs.experiments.grasp_builder import grasp_vecenv_builder, runner_builder
-    from adarl_envs.utils.drop_streams_augmentor import DropStreamsAugmentor
+    from adarl_envs.env.grasp.drop_streams_augmentor import DropStreamsAugmentor
     import os
     import math
 

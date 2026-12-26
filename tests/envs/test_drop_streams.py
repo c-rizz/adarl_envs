@@ -7,7 +7,7 @@ import torch as th
 if importlib.util.find_spec("mujoco") is None:
     pytest.skip("mujoco is not installed", allow_module_level=True)
 from _env_builders import build_grasp_env, field_index, sub_rewards
-from adarl_envs.utils.drop_streams_augmentor import DropStreamsAugmentor
+from adarl_envs.env.grasp.drop_streams_augmentor import DropStreamsAugmentor
 
 pytestmark = [pytest.mark.mujoco, pytest.mark.slow]
 

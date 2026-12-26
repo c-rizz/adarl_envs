@@ -26,7 +26,7 @@ from adarl.utils.keyboard_listener import KeyboardListener
 from adarl.utils.tensor_trees import map_tensor_tree, flatten_tensor_tree, TensorTree
 import adarl.utils.sigint_handler
 from adarl_envs.experiments.grasp_builder import centgrasp_singleenv_builder
-from adarl_envs.env.GraspVecEnv import GraspVecEnv
+from adarl_envs.env.grasp.GraspVecEnv import GraspVecEnv
 from rreal.algorithms.rl_agent import RLAgent, TransitionBatch
 from adarl.utils.base_utils import record_time, clear_recorded_times, print_recorded_times, isinstance_noimport, set_disable_clear_recorded_times
 

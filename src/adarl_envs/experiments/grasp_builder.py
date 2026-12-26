@@ -8,7 +8,7 @@ import time
 from adarl.adapters.BaseSimulationAdapter import BaseSimulationAdapter
 from pathlib import Path
 import adarl.utils.utils
-from adarl_envs.env.GraspVecEnv import GraspVecEnv, GrapVecEnvInitArgs, RobotVecEnvInitArgs
+from adarl_envs.env.grasp.GraspVecEnv import GraspVecEnv, GrapVecEnvInitArgs, RobotVecEnvInitArgs
 from adarl_envs.env.RobotVecEnv import JOINT_FILTERS, LINK_FILTERS
 from adarl.envs.vec.EnvRunner import EnvRunner
 from adarl.envs.vec.Runner2GymWrapper import Runner2GymWrapper

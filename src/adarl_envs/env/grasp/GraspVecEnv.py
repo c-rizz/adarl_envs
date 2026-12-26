@@ -34,7 +34,7 @@ from pathlib import Path
 from adarl_envs.env.env_utils import flattened_joint_penalty_reward
 from adarl.utils.dbg.dbg_checks import dbg_check_finite
 from adarl_envs.env.env_utils import double_bell_reward
-from adarl_envs.utils.red_cube_locator import locate_red_cube
+from adarl_envs.env.grasp.red_cube_locator import locate_red_cube
 from adarl.utils.base_utils import record_time, print_recorded_times, record_region_start, record_region_end, clear_recorded_times, trace_malloc_diffs
 
 import os

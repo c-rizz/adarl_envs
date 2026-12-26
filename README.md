@@ -92,4 +92,4 @@ In this package you can find:
 
 * **env/RobotVecEnv.py**, a base environment for implementing robotics environment
 * **env/LocomotionVecEnv.py**, a locomotion environment, based on RobotVecEnv
-* **env/GraspVecEnv**, a simple grasping envoronment, again based on RobotVecEnv (still very much a work in progress)
+* **env/grasp/GraspVecEnv**, a simple grasping envoronment, again based on RobotVecEnv (still very much a work in progress)

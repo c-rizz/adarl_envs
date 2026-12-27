@@ -205,6 +205,9 @@ def grasp_builder_and_args(args : dict[str,Any]):
     # Steps of the object position observed with --obs-object-position-only, must be the policy's object_position_history_length
     # in solve_grasp_env.py; 1 for policies trained without it (up to 20261226-104521)
     object_position_history_length = 1
+    # Must be the policy's privileged_object_pos_in_goal_frame in solve_grasp_env.py; False for policies trained without it
+    # (up to 20261227-133206)
+    privileged_object_pos_in_goal_frame = False
     mode = args["mode"].lower()
     realworld = mode == "xbot-zmq"
     xbot_mujoco = mode == "xbot-mujoco"
@@ -261,6 +264,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "observe_object_pose" : not obs_cam and not args["obs_object_position_only"],
         "observe_object_position" : not obs_cam and args["obs_object_position_only"],
         "object_position_history_length" : object_position_history_length,
+        "privileged_object_pos_in_goal_frame" : privileged_object_pos_in_goal_frame,
         "observe_initial_object_pose" : False,
         # On the robot the object pose is not known: without the camera the policy observes the placeholder
         "allow_object_pose_placeholder" : not obs_cam,

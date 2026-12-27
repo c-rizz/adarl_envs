@@ -462,3 +462,107 @@ class TestObjectPositionHistory:
         assert list(columns) == ["base.vec"]
         labels = [str(env.single_observation_space.spaces["base.vec"].labels[c]) for c in columns["base.vec"]]
         assert labels == [f"grasp_obs.[0,VIEWED_OBJECT_POS,{i}]" for i in range(3)]
+
+
+class TestEpisodeWithoutReinit:
+    """An episode that starts without reinitializing the robot leaves a held object in the gripper and only changes the
+    goal. An object that is not held is placed on the ground, as in the other episodes."""
+
+    @pytest.fixture()
+    def built(self, tmp_path):
+        # every episode after the first starts without reinitializing the robot
+        return build_grasp_env(str(tmp_path), {**REWARD_WEIGHTS, "init_on_reset_ratio" : 0.0, "blind_episodes_ratio" : 0.0})
+
+    def _object_pose(self, env) -> th.Tensor:
+        return env._adapter.getLinksPose(env._object_link_id, use_com_pose=False)[0, 0].clone()
+
+    def _start_episode(self, built, lift : float, hand_distance : float) -> tuple[th.Tensor, th.Tensor]:
+        """Raises the object by lift, starts an episode with the gripper at hand_distance from the object, and gives the
+        object's pose before and after."""
+        env = built.env
+        pose = self._object_pose(env)
+        pose[2] += lift
+        env._adapter.setLinksStateDirect(link_names=[env._grasping_conf.grasping_init_args.target_object_link],
+                                         link_states_pose_vel=th.cat([pose, th.zeros(6)]).view(1, 1, 13),
+                                         vec_mask=th.ones(1, dtype=th.bool))
+        env._reinit_state(vec_mask=th.ones(1, dtype=th.bool), adapter_data=env._get_adapter_data())
+        state = env._current_state
+        obj = field_index(env, env.STATE_GRASPING, env.GRASPING_POSES.OBJECT_POSE)
+        state[env.STATE_GRIPPER_POINTS][:, 0] = (state[env.STATE_GRASPING][:, 0, obj, :3].unsqueeze(1)
+                                                 + th.tensor([hand_distance, 0.0, 0.0]))
+        before = self._object_pose(env)
+        env.initialize_episodes(vec_mask=th.ones(1, dtype=th.bool))
+        assert not env._current_episode_config.vec_init_on_reset[0]
+        return before, self._object_pose(env)
+
+    def test_held_object_stays_and_the_goal_changes(self, built):
+        env = built.env
+        config = env._grasping_episode_config
+        goal, rest = env.get_goals().clone(), config.object_rest_half_height.clone()
+        initial = config.initial_object_pose.clone()
+        before, after = self._start_episode(built, lift=0.3, hand_distance=0.02)
+        assert th.allclose(before, after, atol=1e-4), "the object was moved"
+        assert not th.allclose(goal[:, :3], env.get_goals()[:, :3], atol=1e-3), "the goal did not change"
+        assert th.equal(rest, config.object_rest_half_height) and th.equal(initial, config.initial_object_pose)
+        lift = env.get_states()[env.STATE_OBJECT_LIFT][0, 0, 0, 0].item()
+        assert lift == pytest.approx(0.3, abs=0.02)
+
+    @pytest.mark.parametrize("lift, hand_distance", [(0.3, 0.3), (0.0, 0.02)])
+    def test_object_not_held_is_placed_on_the_ground(self, built, lift, hand_distance):
+        env = built.env
+        before, after = self._start_episode(built, lift=lift, hand_distance=hand_distance)
+        assert not th.allclose(before[:2], after[:2], atol=1e-3), "the object was not placed again"
+        assert after[2].item() == pytest.approx(env._grasping_episode_config.initial_object_pose[0, 2].item(), abs=1e-3)
+
+    def test_model_values_stay_those_being_simulated(self, built):
+        env = built.env
+        config = env._current_episode_config
+        names = ("link_masses_ratios", "link_frictions_ratios", "joint_armatures_ratios", "joint_dampings_ratios",
+                 "joint_frictionlosses_ratios", "link_coms_diffs", "link_scales")
+        for name in names:
+            getattr(config, name).fill_(1.23)
+        self._start_episode(built, lift=0.3, hand_distance=0.02)
+        for name in names:
+            assert (getattr(config, name) == 1.23).all(), f"{name} changed without altering the model"
+
+
+class TestObjectPosInGoalFrame:
+    """privileged_object_pos_in_goal_frame gives the critic the object position in the goal's frame: levelled, turned
+    with the body's yaw, at the body's horizontal position, and with z as the absolute height."""
+
+    def test_only_the_privileged_group_observes_it(self, grasp):
+        env = grasp.env
+        columns = observation_columns(env.single_observation_space, env.STATE_GRASPING_OBS, env.GRASPING_OBS.OBJECT_POS_IN_GOAL_FRAME)
+        assert list(columns) == ["privileged.vec"] and len(columns["privileged.vec"]) == 3
+
+    def test_without_it_the_labels_are_those_of_the_older_policies(self, tmp_path):
+        env = build_grasp_env(str(tmp_path), {**REWARD_WEIGHTS, "privileged_object_pos_in_goal_frame" : False}).env
+        assert observation_columns(env.single_observation_space, env.STATE_GRASPING_OBS, env.GRASPING_OBS.OBJECT_POS_IN_GOAL_FRAME) == {}
+
+    def test_matches_the_goal_when_the_object_is_there_with_the_body_tilted(self, grasp):
+        """With the body moved, turned and tilted, an object placed at the goal has the goal's coordinates."""
+        env = grasp.env
+        all_vecs = th.ones(1, dtype=th.bool)
+        roll, pitch, yaw = 0.2, -0.3, 0.8
+        cr, sr, cp, sp, cy, sy = (f(a/2) for a in (roll, pitch, yaw) for f in (math.cos, math.sin))
+        body_pose = th.tensor([[0.3, -0.4, 0.6, sr*cp*cy-cr*sp*sy, cr*sp*cy+sr*cp*sy, cr*cp*sy-sr*sp*cy, cr*cp*cy+sr*sp*sy]])
+        try:
+            env._adapter.setLinksStateDirect(link_names=[env._configuration.main_body_link],
+                                             link_states_pose_vel=th.cat([body_pose, th.zeros(1, 6)], dim=1).view(1, 1, 13),
+                                             vec_mask=all_vecs)
+            goal = env.get_goals()[0, :3]
+            # from the frame's definition: turned by the yaw only, z kept
+            object_pos = th.stack([body_pose[0, 0] + math.cos(yaw)*goal[0] - math.sin(yaw)*goal[1],
+                                   body_pose[0, 1] + math.sin(yaw)*goal[0] + math.cos(yaw)*goal[1],
+                                   goal[2]])
+            env._adapter.setLinksStateDirect(link_names=[env._grasping_conf.grasping_init_args.target_object_link],
+                                             link_states_pose_vel=th.cat([object_pos, th.tensor([0., 0., 0., 1.]), th.zeros(6)]).view(1, 1, 13),
+                                             vec_mask=all_vecs)
+            env._reinit_state(vec_mask=all_vecs, adapter_data=env._get_adapter_data())
+            obs = env.get_states()[env.STATE_GRASPING_OBS][0, 0]
+            in_goal_frame = obs[field_index(env, env.STATE_GRASPING_OBS, env.GRASPING_OBS.OBJECT_POS_IN_GOAL_FRAME)]
+            in_body_frame = obs[field_index(env, env.STATE_GRASPING_OBS, env.GRASPING_OBS.OBJECT_POS)]
+            assert th.allclose(in_goal_frame, goal.to(in_goal_frame.dtype), atol=1e-4)
+            assert not th.allclose(in_body_frame, goal.to(in_body_frame.dtype), atol=0.05), "the body was not tilted"
+        finally:
+            grasp.runner.reset()

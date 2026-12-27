@@ -99,6 +99,10 @@ class GrapVecEnvInitArgs():
     """Steps of the object position observe_object_position observes, the current one first: 1 gives only the current
     one. Each is relative to the main body at its own step, and keeps the noise it was observed with. After a reset
     all of them hold the first position."""
+    privileged_object_pos_in_goal_frame : bool = False
+    """Also put in the privileged observation the true object position in the goal's frame, the body's heading frame (see
+    EpisodeGraspingConfiguration.goal_object_pose), as the OBJECT_POS_IN_GOAL_FRAME field. The object position the
+    observations have otherwise is in the body frame, which tilts and moves up and down with the body."""
     noise_object_pos_ep_mustd_step_std : tuple[float, float, float] = (0.0, 0.0, 0.0)
     """Error added to the object position observe_object_pose and observe_object_position observe, in meters, as
     a camera-based estimate of it would have: each episode draws an offset per axis with the given mean and
@@ -361,6 +365,9 @@ class GrapVecEnvInitArgs():
     """Object-goal distance, in meters, within which the object counts as being at its goal. The success info is 1
     while it is there with the drop flag off, and while it lies on its surface (see on_ground_max_lift) with the flag
     on. The ep_goal_reached info is 1 once ep_min_obj2goal_dist gets below this distance, whatever the flag."""
+    held_max_hand_distance : float = 0.06
+    """Object-gripper distance, in meters, within which a lifted object counts as held. An episode that starts without
+    reinitializing the robot (see init_on_reset_ratio) leaves a held object in the gripper, and only gets a new goal."""
     on_ground_max_lift : float = 0.01
     """Lift, in meters (see reward_object_lift_weight), up to which the object counts as lying on its surface: the
     drop_correct info is 1 while it does with the drop flag on, and while it does not with the flag off. Without
@@ -606,7 +613,8 @@ class GraspVecEnv(RobotVecEnv):
                                     "GRIPPER_POS",
                                     "GRIPPER_ROT_X",
                                     "GRIPPER_ROT_Y",
-                                    "VIEWED_OBJECT_POS" # the object position observe_object_position observes: as last seen by the head camera with object_position_needs_view, else the true one
+                                    "VIEWED_OBJECT_POS", # the object position observe_object_position observes: as last seen by the head camera with object_position_needs_view, else the true one
+                                    "OBJECT_POS_IN_GOAL_FRAME" # see privileged_object_pos_in_goal_frame
                                     ], start=0)
     # VIEWED_OBJECT_POS with its history, observed instead of it with object_position_history_length > 1: the history
     # length is the same for a whole substate, and the rest of GRASPING_OBS has none.
@@ -836,6 +844,8 @@ class GraspVecEnv(RobotVecEnv):
                                                         blind = self._thzeros((num_envs,)),
                                                         depth_degraded = self._thzeros((num_envs,)),
                                                         drop = self._thzeros((num_envs,)))
+        # The envs whose current episode started with the object left in the gripper, see held_max_hand_distance
+        self._object_kept = self._thzeros((num_envs,), dtype=th.bool)
         if not grasp_init_args.drop_command:
             drop_settings = {name : getattr(grasp_init_args, name)
                              for name in ("drop_start_probability", "drop_rate_per_sec", "drop_rate_at_goal_per_sec",
@@ -1234,6 +1244,10 @@ class GraspVecEnv(RobotVecEnv):
             base_observable_fields += [ self.GRASPING_OBS.INITIAL_OBJ_POS,
                                         self.GRASPING_OBS.INITIAL_OBJ_ROT_X,
                                         self.GRASPING_OBS.INITIAL_OBJ_ROT_Y]
+        # The true object position, not the one last seen
+        privileged_unobserved_fields = [self.GRASPING_OBS.VIEWED_OBJECT_POS]
+        if not init_args.privileged_object_pos_in_goal_frame:
+            privileged_unobserved_fields.append(self.GRASPING_OBS.OBJECT_POS_IN_GOAL_FRAME)
         grasping_obs_state_helper = ThBoxStateHelper( field_names=[e for e in self.GRASPING_OBS],
                                                     dtype=self._obs_dtype,
                                                     th_device=self._th_device,
@@ -1249,9 +1263,8 @@ class GraspVecEnv(RobotVecEnv):
                                                             observable_subfields=None),
                                                         "privileged": ThBoxStateHelper.SimpleObsDef(
                                                             obs_history_length=1,
-                                                            # The true object position, not the one last seen
                                                             observable_fields=[f for f in self.GRASPING_OBS
-                                                                               if f != self.GRASPING_OBS.VIEWED_OBJECT_POS],
+                                                                               if f not in privileged_unobserved_fields],
                                                             observable_subfields=None),
                                                             })
         object_pos_noise = self._grasping_conf.grasping_init_args.noise_object_pos_ep_mustd_step_std
@@ -2130,12 +2143,16 @@ class GraspVecEnv(RobotVecEnv):
                                           ep_body_pose)
             object_pose  = current_object_pose
             gripper_pose = current_gripper_pose
+            world_object_pose = th.cat([ep_body_pose[:, :3] + th_quat_rotate(object_pose[:, :3].expand(vec_size, 3), ep_body_pose[:, 3:7]),
+                                        quat_mul_xyzw(ep_body_pose[:, 3:7], object_pose[:, 3:7].expand(vec_size, 4))], dim=1)
+            object_pos_in_goal_frame = self._world_to_goal(world_object_pose, ep_body_pose)[:, :3]
         else:
             body_pose = body_state_13[:, :7]
             goal_pose    = _pose_to_frame(self._goal_to_world(self._grasping_episode_config.goal_object_pose, body_pose),
                                           body_pose)
             object_pose  = _pose_to_frame(current_object_pose, body_pose)
             gripper_pose = _pose_to_frame(current_gripper_pose, body_pose)
+            object_pos_in_goal_frame = self._world_to_goal(current_object_pose, body_pose)[:, :3]
         new_grasping_state = {self.GRASPING_POSES.GOAL_POSE   : goal_pose.expand(self.num_envs,7),
                               self.GRASPING_POSES.OBJECT_POSE : object_pose.expand(self.num_envs,7),
                               self.GRASPING_POSES.ABS_OBJECT_POSE : current_object_pose.expand(self.num_envs,7),
@@ -2185,7 +2202,8 @@ class GraspVecEnv(RobotVecEnv):
                                                    self.GRASPING_OBS.GRIPPER_POS       : gripper_pose[:, :3].expand(self.num_envs,3),
                                                    self.GRASPING_OBS.GRIPPER_ROT_X     : gripper_rot_x,
                                                    self.GRASPING_OBS.GRIPPER_ROT_Y     : gripper_rot_y,
-                                                   self.GRASPING_OBS.VIEWED_OBJECT_POS : viewed_object_pos.expand(self.num_envs,3)}
+                                                   self.GRASPING_OBS.VIEWED_OBJECT_POS : viewed_object_pos.expand(self.num_envs,3),
+                                                   self.GRASPING_OBS.OBJECT_POS_IN_GOAL_FRAME : object_pos_in_goal_frame.expand(self.num_envs,3)}
         if self._viewed_object_history:
             new_inst_state[self.STATE_VIEWED_OBJECT] = {self.VIEWED_OBJECT.POS : viewed_object_pos.expand(self.num_envs,3)}
         if body_state_13 is None:
@@ -2704,19 +2722,27 @@ class GraspVecEnv(RobotVecEnv):
                                                         self._grasping_conf.grasping_init_args.target_object_link)
             masses_ratios = self._current_episode_config.link_masses_ratios.clone()
             masses_ratios[:, self._object_mass_ratio_col] = self._sample_distr((self.num_envs,), self._object_mass_ratio_distribution)
-            masked_assign(self._current_episode_config.link_masses_ratios, vec_mask, masses_ratios)
+            # Only where the model gets altered, as in the base class
+            reinit_vecs = th.logical_and(self._current_episode_config.vec_init_on_reset, vec_mask)
+            masked_assign(self._current_episode_config.link_masses_ratios, reinit_vecs, masses_ratios)
             self._fill_randomization_state(vec_mask)
         blind_episodes_ratio = self._grasping_conf.grasping_init_args.blind_episodes_ratio
         if blind_episodes_ratio > 0:
             blind = (self._thrand((self.num_envs,)) < blind_episodes_ratio).to(self._grasping_episode_config.blind.dtype)
             masked_assign(self._grasping_episode_config.blind, vec_mask, blind)
+        # Without a reinitialization a held object stays in the gripper. Not in the blind episodes, which are about
+        # standing still without seeing the object. The state is still the last one of the previous episode.
+        object_kept = (th.logical_not(self._current_episode_config.vec_init_on_reset)
+                       & self._object_held(self._current_state)
+                       & (self._grasping_episode_config.blind < 0.5))
+        masked_assign(self._object_kept, vec_mask, object_kept)
         if self._grasping_conf.grasping_init_args.drop_command:
             drop = (self._thrand((self.num_envs,)) < self._grasping_conf.grasping_init_args.drop_start_probability)
             masked_assign(self._grasping_episode_config.drop, vec_mask, drop.to(self._grasping_episode_config.drop.dtype))
         if (self._grasping_conf.grasping_init_args.object_position_needs_view
                 or self._grasping_conf.grasping_init_args.object_position_from_red_cube):
             # Until the object is first seen, the middle of the manipulation area, as with an adapter that cannot report it
-            self._last_seen_object_pos = th.where(vec_mask.unsqueeze(1),
+            self._last_seen_object_pos = th.where((vec_mask & ~self._object_kept).unsqueeze(1),
                                                   self._thtens(self._obj_pose_placeholder[:3]).expand(self.num_envs, 3),
                                                   self._last_seen_object_pos)
         stereo_degradation_ratio = self._grasping_conf.grasping_init_args.stereo_degradation_ratio
@@ -2738,6 +2764,10 @@ class GraspVecEnv(RobotVecEnv):
             object_face = th.zeros((self.num_envs,), device=self._th_device, dtype=th.long)
         object_up_axis = self._object_face_up_axis[object_face]
         object_rest_half_height = self._cube_base_size/2*self._object_scales_xyz().gather(1, object_up_axis.unsqueeze(1)).squeeze(1)
+        # A kept object is not placed again: its lift stays measured from where it was resting
+        table_height = th.where(self._object_kept, self._grasping_episode_config.table_height, table_height)
+        object_rest_half_height = th.where(self._object_kept, self._grasping_episode_config.object_rest_half_height,
+                                           object_rest_half_height)
         min_obj_z = table_height + object_rest_half_height + 0.005
         init_obj_minmax_z = min_obj_z.view(self.num_envs,1,1).expand(self.num_envs,2,1)
         init_obj_area_minmax_xyz = th.cat([self._grasping_conf.init_obj_area_minmax_xy.expand(self.num_envs,2,2),
@@ -2768,6 +2798,8 @@ class GraspVecEnv(RobotVecEnv):
         # record_time("GraspVecEnv._set_current_ep_config: sampled initial object quat")
         sampled_initial_obj_pose = th.cat([sampled_initial_object_position,
                                    sampled_initial_obj_quat], dim=1).view((self.num_envs,7))
+        sampled_initial_obj_pose = th.where(self._object_kept.unsqueeze(1),
+                                            self._grasping_episode_config.initial_object_pose, sampled_initial_obj_pose)
         # record_time("GraspVecEnv._set_current_ep_config: sampled initial object pose")
         masked_assign(self._grasping_episode_config.table_height, vec_mask, table_height)
         masked_assign(self._grasping_episode_config.object_rest_half_height, vec_mask, object_rest_half_height)
@@ -2901,6 +2933,12 @@ class GraspVecEnv(RobotVecEnv):
         closest = segments_start + along.unsqueeze(-1)*segments
         return th.linalg.norm(obj_position.unsqueeze(1) - closest, dim=-1).amin(dim=1)
 
+    def _object_held(self, state) -> th.Tensor:
+        """Whether the object is lifted and in the gripper, shape (envs,), see held_max_hand_distance."""
+        lift = state[self.STATE_OBJECT_LIFT][:,0,self.OBJECT_LIFT.LIFT,0]
+        return ((lift > self._grasping_conf.grasping_init_args.reward_object_lift_height)
+                & (self._obj2hand_distance(state) < self._grasping_conf.grasping_init_args.held_max_hand_distance))
+
     def _set_gripper_marker_pose(self, vec_mask : th.Tensor):
         if is_full_simulation(self._adapter) and self._grasping_conf.show_gripper_marker:
             gripper_pose_body = self._current_state[self.STATE_GRASPING][:,0,self.GRASPING_POSES.GRIPPER_POSE]
@@ -2942,7 +2980,7 @@ class GraspVecEnv(RobotVecEnv):
             obj_state[:,0,:7] = self._grasping_episode_config.initial_object_pose[:]
             self._adapter.setLinksStateDirect(link_names=[self._grasping_conf.grasping_init_args.target_object_link],
                                               link_states_pose_vel=obj_state,
-                                              vec_mask=vec_mask)
+                                              vec_mask=vec_mask & ~self._object_kept)
             if is_full_simulation(self._adapter):
                 # With obs_camera_fps the episode starts from a frame of its initial state, and draws its mean latency
                 self._adapter.reset_delays(vec_mask)
@@ -2958,7 +2996,7 @@ class GraspVecEnv(RobotVecEnv):
         obj_state[:,0,:7] = self._grasping_episode_config.initial_object_pose[:]
         self._adapter.setLinksStateDirect(link_names=[self._grasping_conf.grasping_init_args.target_object_link],
                                           link_states_pose_vel=obj_state,
-                                          vec_mask=vec_mask)
+                                          vec_mask=vec_mask & ~self._object_kept)
 
     @override
     def get_ui_renderings(self, vec_mask : th.Tensor) -> tuple[list[th.Tensor], th.Tensor]:

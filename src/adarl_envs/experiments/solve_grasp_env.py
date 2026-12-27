@@ -132,6 +132,7 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "observe_object_pose" : not obs_cam and observe_object_orientation,
         "observe_object_position" : not obs_cam and not observe_object_orientation,
         "object_position_history_length" : 3, # steps of the object position observed, only with observe_object_position
+        "privileged_object_pos_in_goal_frame" : True, # the critic also gets the object position in the same frame as the goal
         "object_position_needs_view" : object_position_needs_view,
         "observe_initial_object_pose" : False,
         "noise_action_delay_mustd_std" : (0.008, 0.005*n, 0.0025*n),

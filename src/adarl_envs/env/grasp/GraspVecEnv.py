@@ -40,7 +40,6 @@ from adarl.utils.base_utils import record_time, print_recorded_times, record_reg
 import os
 disable_compile = bool(os.environ.get("DISABLE_ENV_TH_COMPILE", False))
 
-@th.jit.script
 def bell_reward(error : th.Tensor, zero_rew_dist : th.Tensor):
     """A bell-shaped reward function. It's 1 at error = 0, it reaches about zero (~0.0183) at error = zero_rew_dist
 
@@ -58,7 +57,6 @@ def bell_reward(error : th.Tensor, zero_rew_dist : th.Tensor):
     """
     return th.exp(-(2*error/zero_rew_dist)**2)
 
-@th.jit.script
 def ramp_reward(error : th.Tensor, zero_rew_dist : th.Tensor):
     return 1-error/zero_rew_dist
 
@@ -2240,7 +2238,6 @@ class GraspVecEnv(RobotVecEnv):
 
 
     @staticmethod
-    @th.jit.script
     def _flattened_penalty_reward(x, max_rew, exponent : float, flattening_scale : float):
         """A penalty produced by raising abs(x) at the power of exponent, and flattening it with
             a flipped exponential, scaled with flattening_scale. With exponent=15 and
@@ -2251,7 +2248,6 @@ class GraspVecEnv(RobotVecEnv):
         return th.tanh((th.mean(th.pow(th.abs(x),exponent)*(1-th.exp(-(x/flattening_scale)**2)), dim=1))/max_rew)*max_rew
 
     @staticmethod
-    @th.jit.script
     def _penalty_reward(x, max_rew, exponent : float):
         """A penalty produced by raising abs(x) at the power of exponent, and squashing
             it with a tanh to be under max_rew.

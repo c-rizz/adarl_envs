@@ -28,12 +28,12 @@ def test_without_link_poses_and_velocities_from_the_adapter(tmp_path):
                                             "link_velocities_from_adapter" : False,
                                             "allow_object_pose_placeholder" : True,
                                             "allow_link_velocity_placeholder" : True,
-                                            "reward_feet_linvel_weight" : 1.0})
+                                            "reward_feet_slip_weight" : 1.0})
     env = grasp.env
     state = grasp.fresh_state()
     assert (state[env.STATE_GRASPING_VELOCITIES] == 0).all()
     for field in (env.FEET.FEET_VEL_X, env.FEET.FEET_VEL_Y):
         assert (state[env.STATE_FEET][:, 0, field_index(env, env.STATE_FEET, field)] == 0).all()
     rews = sub_rewards(env, state)
-    assert rews["feet_linvel"] == 0.0
+    assert rews["feet_slip"] == 0.0
     assert rews["object_pose"] == 0.0 and rews["gripper_pose"] == 0.0

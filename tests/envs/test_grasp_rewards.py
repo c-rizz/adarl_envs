@@ -29,7 +29,7 @@ REWARD_WEIGHTS = {
     "reward_gripper_grasp_weight" :         1.0,
     "reward_velocity_tracking_weight" :     1.0,
     "reward_yaw_vel_track_weight" :         1.0,
-    "reward_feet_linvel_weight" :           1.0,
+    "reward_feet_slip_weight" :             1.0,
     "reward_safety_weight" :                1.0,
     # the drop command, with the rewards gated by its flag
     "drop_command" :                        True,
@@ -181,7 +181,7 @@ class TestBodyPosture:
 class TestFeetSlip:
     """Penalizes the horizontal speed of the feet that are on the ground."""
 
-    def _feet_linvel(self, grasp, vel_x : float, vel_y : float, on_ground : float) -> float:
+    def _feet_slip(self, grasp, vel_x : float, vel_y : float, on_ground : float) -> float:
         env = grasp.env
         state = grasp.fresh_state()
         feet = state[env.STATE_FEET]
@@ -192,15 +192,20 @@ class TestFeetSlip:
         feet[:, 0, field_index(env, env.STATE_FEET, env.FEET.FEET_VEL_X), 0] = vel_x
         feet[:, 0, field_index(env, env.STATE_FEET, env.FEET.FEET_VEL_Y), 0] = vel_y
         assert nfeet > 0
-        return _rew(grasp, state, "feet_linvel")
+        return _rew(grasp, state, "feet_slip")
 
     def test_sliding_foot_on_the_ground_is_penalized_along_x_and_y(self, grasp):
-        still = self._feet_linvel(grasp, 0.0, 0.0, 1.0)
-        assert self._feet_linvel(grasp, 0.5, 0.0, 1.0) < still
-        assert self._feet_linvel(grasp, 0.0, 0.5, 1.0) < still
+        still = self._feet_slip(grasp, 0.0, 0.0, 1.0)
+        assert self._feet_slip(grasp, 0.5, 0.0, 1.0) < still
+        assert self._feet_slip(grasp, 0.0, 0.5, 1.0) < still
 
     def test_moving_foot_in_the_air_is_not_penalized(self, grasp):
-        assert self._feet_linvel(grasp, 0.5, 0.5, 0.0) == self._feet_linvel(grasp, 0.0, 0.0, 1.0)
+        assert self._feet_slip(grasp, 0.5, 0.5, 0.0) == self._feet_slip(grasp, 0.0, 0.0, 1.0)
+
+    def test_slow_creep_is_penalized_and_fast_slip_is_bounded(self, grasp):
+        fastest = self._feet_slip(grasp, 10.0, 0.0, 1.0)
+        assert self._feet_slip(grasp, 0.05, 0.0, 1.0) < 0.05*fastest
+        assert self._feet_slip(grasp, 1.0, 0.0, 1.0) == pytest.approx(fastest, rel=1e-3)
 
 
 class TestJointPenalties:
@@ -564,5 +569,44 @@ class TestObjectPosInGoalFrame:
             in_body_frame = obs[field_index(env, env.STATE_GRASPING_OBS, env.GRASPING_OBS.OBJECT_POS)]
             assert th.allclose(in_goal_frame, goal.to(in_goal_frame.dtype), atol=1e-4)
             assert not th.allclose(in_body_frame, goal.to(in_body_frame.dtype), atol=0.05), "the body was not tilted"
+        finally:
+            grasp.runner.reset()
+
+
+class TestPrivilegedFeetState:
+    """privileged_feet_state gives the critic each foot's horizontal velocity, in the body's heading frame, and contact."""
+
+    def test_only_the_privileged_group_observes_it(self, grasp):
+        env = grasp.env
+        for field in env.FEET:
+            columns = observation_columns(env.single_observation_space, env.STATE_FEET, field)
+            assert list(columns) == ["privileged.vec"] and len(columns["privileged.vec"]) == 4
+
+    def test_without_it_the_labels_are_those_of_the_older_policies(self, tmp_path):
+        env = build_grasp_env(str(tmp_path), {**REWARD_WEIGHTS, "privileged_feet_state" : False}).env
+        for field in env.FEET:
+            assert observation_columns(env.single_observation_space, env.STATE_FEET, field) == {}
+
+    def test_velocity_is_along_the_heading_axes(self, grasp):
+        """The robot turned by yaw and moving forward along its heading: every foot moves along x only."""
+        env = grasp.env
+        all_vecs = th.ones(1, dtype=th.bool)
+        yaw, speed = 0.8, 0.3
+        body_state = th.tensor([[0.3, -0.4, 0.6, 0.0, 0.0, math.sin(yaw/2), math.cos(yaw/2),
+                                 speed*math.cos(yaw), speed*math.sin(yaw), 0.0, 0.0, 0.0, 0.0]])
+        try:
+            env._adapter.setLinksStateDirect(link_names=[env._configuration.main_body_link],
+                                             link_states_pose_vel=body_state.view(1, 1, 13),
+                                             vec_mask=all_vecs)
+            joints = env._configuration.joints_agent_controlled
+            joint_states = env._adapter.getJointsState(joints).clone()
+            joint_states[:, :, 1:] = 0.0
+            env._adapter.setJointsStateDirect(joint_names=joints, joint_states_pve=joint_states[:, :, :3], vec_mask=all_vecs)
+            env._reinit_state(vec_mask=all_vecs, adapter_data=env._get_adapter_data())
+            feet = env.get_states()[env.STATE_FEET][0, 0]
+            vel_x = feet[field_index(env, env.STATE_FEET, env.FEET.FEET_VEL_X)]
+            vel_y = feet[field_index(env, env.STATE_FEET, env.FEET.FEET_VEL_Y)]
+            assert th.allclose(vel_x, th.full_like(vel_x, speed), atol=1e-3)
+            assert th.allclose(vel_y, th.zeros_like(vel_y), atol=1e-3)
         finally:
             grasp.runner.reset()

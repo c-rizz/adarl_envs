@@ -109,30 +109,31 @@ def runFunction(seed, folderName, resumeModelFile, run_id, args):
         "reward_object_lift_height" :           0.02,
         "reward_joint_stand_position_weight" :  1.0, # only in the blind episodes
         "reward_joint_stand_velocity_weight" :  1.0, # only in the blind episodes
+        "reward_drop_contact_weight" :          1.0*drop, # with the drop flag on: penalty while the gripper touches the object
+        "reward_drop_release_weight" :          1.0*drop, # with the drop flag on: the gripper away from the object, maxed at drop_release_distance
+        "reward_height_position_weight" :       2.0,
+        "reward_pitchnroll_weight" :            1.0,
+        "reward_velocity_tracking_weight" :     0.0,
+        "reward_yaw_vel_track_weight" :         0.0,
+        "reward_feet_slip_weight" :             1.0, # penalty on the horizontal speed of the feet touching the ground
+        "reward_safety_weight" :                0.0,
         "drop_command" :                        drop, # the policy is told when to drop the object
         "drop_gates_rewards" :                  not drop, # off: the augmentor selects the rewards that count
         "drop_start_probability" :              0.0, # the drop flag is on from the start
         "drop_rate_per_sec" :                   0.0135*drop, # the drop flag switches on, per second: in about 1 episode in 10 (7.8 s) away from the goal
         "drop_rate_at_goal_per_sec" :           1.0*drop, # the same, with the object within drop_goal_distance of its goal
         "drop_goal_distance" :                  0.05,
-        "reward_drop_contact_weight" :          1.0*drop, # with the drop flag on: penalty while the gripper touches the object
-        "reward_drop_release_weight" :          1.0*drop, # with the drop flag on: the gripper away from the object, maxed at drop_release_distance
         "drop_release_distance" :               0.05,
         "reward_drop_object_xyvel_weight" :     1.0*drop, # with the drop flag on: penalty on the object's horizontal speed
         "drop_object_speed_scale" :             0.1,
         "gripper_close_distance" :              0.05,
-        "reward_height_position_weight" :       2.0,
-        "reward_pitchnroll_weight" :            1.0,
-        "reward_velocity_tracking_weight" :     0.0,
-        "reward_yaw_vel_track_weight" :         0.0,
-        "reward_feet_linvel_weight" :           0.0,
         "neutral_body_height" : 0.45,
-        "reward_safety_weight" : 0.0,
         "target_object_link" : ("cube","cube"),
         "observe_object_pose" : not obs_cam and observe_object_orientation,
         "observe_object_position" : not obs_cam and not observe_object_orientation,
         "object_position_history_length" : 3, # steps of the object position observed, only with observe_object_position
         "privileged_object_pos_in_goal_frame" : True, # the critic also gets the object position in the same frame as the goal
+        "privileged_feet_state" :               True, # the critic also gets the feet's horizontal velocity and ground contact
         "object_position_needs_view" : object_position_needs_view,
         "observe_initial_object_pose" : False,
         "noise_action_delay_mustd_std" : (0.008, 0.005*n, 0.0025*n),

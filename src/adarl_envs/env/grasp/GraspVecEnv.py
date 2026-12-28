@@ -80,7 +80,7 @@ class GrapVecEnvInitArgs():
     reward_pitchnroll_weight : float
     reward_velocity_tracking_weight : float
     reward_yaw_vel_track_weight : float
-    reward_feet_linvel_weight : float
+    reward_feet_slip_weight : float
     target_object_link : tuple[str,str]
     table_height : DistributionDef
     feet_contact_links : list[tuple[str,str]]
@@ -103,6 +103,9 @@ class GrapVecEnvInitArgs():
     """Also put in the privileged observation the true object position in the goal's frame, the body's heading frame (see
     EpisodeGraspingConfiguration.goal_object_pose), as the OBJECT_POS_IN_GOAL_FRAME field. The object position the
     observations have otherwise is in the body frame, which tilts and moves up and down with the body."""
+    privileged_feet_state : bool = False
+    """Also put in the privileged observation each foot's horizontal velocity, along the axes of the body's heading
+    frame, and whether it touches the ground: what the feet-slip reward is made of."""
     noise_object_pos_ep_mustd_step_std : tuple[float, float, float] = (0.0, 0.0, 0.0)
     """Error added to the object position observe_object_pose and observe_object_position observe, in meters, as
     a camera-based estimate of it would have: each episode draws an offset per axis with the given mean and
@@ -551,7 +554,7 @@ class GraspVecEnv(RobotVecEnv):
         pitchnroll : th.Tensor
         velocity_tracking : th.Tensor
         yaw_vel_track : th.Tensor
-        feet_linvel : th.Tensor
+        feet_slip : th.Tensor
         gripper_close : th.Tensor
         gripper_grasp : th.Tensor
         manipulator_ground_contact : th.Tensor
@@ -807,7 +810,7 @@ class GraspVecEnv(RobotVecEnv):
                 pitchnroll = self._thtens(grasp_init_args.reward_pitchnroll_weight),
                 velocity_tracking = self._thtens(grasp_init_args.reward_velocity_tracking_weight),
                 yaw_vel_track = self._thtens(grasp_init_args.reward_yaw_vel_track_weight),
-                feet_linvel = self._thtens(grasp_init_args.reward_feet_linvel_weight),
+                feet_slip = self._thtens(grasp_init_args.reward_feet_slip_weight),
                 gripper_close = self._thtens(grasp_init_args.reward_gripper_close_weight),
                 gripper_grasp = self._thtens(grasp_init_args.reward_gripper_grasp_weight),
                 manipulator_ground_contact = self._thtens(grasp_init_args.reward_manipulator_ground_contact_weight),
@@ -1376,11 +1379,12 @@ class GraspVecEnv(RobotVecEnv):
                                                         obs_history_length=1,
                                                         observable_fields=None,
                                                         observable_subfields=None)})
-        # Feet horizontal velocity and ground contact are tracked only to drive the feet-slip penalty, so they are not observed.
+        # Feet horizontal velocity and ground contact drive the feet rewards, and are observed only with privileged_feet_state.
+        observe_feet = init_args.privileged_feet_state
         self._state_helper = self._state_helper.add_substate(GraspVecEnv.STATE_FEET,
                                                              feet_state_helper,
                                                              obs_defs={"base":{"observable":False,"concatenate":False,"noise":None},
-                                                                       "privileged":{"observable":False,"concatenate":False,"noise":None}})
+                                                                       "privileged":{"observable":observe_feet,"concatenate":observe_feet,"noise":None}})
 
         num_gripper_pairs = max(len(self._grasping_conf.grasping_init_args.manipulator_all_links), 1)
         gripper_state_helper = ThBoxStateHelper( field_names=[e for e in self.GRIPPER],
@@ -2221,9 +2225,14 @@ class GraspVecEnv(RobotVecEnv):
                                    self.GRASPING_VELOCITIES.GRIPPER_ANGVEL: gripper_angvel.expand(self.num_envs,3)}
         new_inst_state[self.STATE_GRASPING_VELOCITIES] = new_grasping_velocities
 
-        # World-frame horizontal feet velocity plus the ground-contact flag. The slip penalty uses only the XY
-        # components (matching LocomotionVecEnv), and their norm is frame-invariant so no body-frame transform is needed.
-        feet_linvel_xy = current_feetbottom_linvel_angvel[:, :, :2] # (vec_size, nfeet, 2)
+        # Horizontal feet velocity, along the axes of the body's heading frame, plus the ground-contact flag. The slip
+        # penalty uses only its norm (as LocomotionVecEnv does), which is the same as in the world frame.
+        feet_linvel = current_feetbottom_linvel_angvel[:, :, :3] # (vec_size, nfeet, 3)
+        _, heading_quat = self._heading_frame(self._current_episode_config.vec_body_pose_xyzxyzw if body_state_13 is None
+                                              else body_state_13[:, :7])
+        feet_linvel_xy = th_quat_rotate(feet_linvel.reshape(-1, 3),
+                                        th_quat_conj(heading_quat).unsqueeze(1).expand(feet_linvel.shape[0], feet_linvel.shape[1], 4).reshape(-1, 4)
+                                        ).view(feet_linvel.shape)[:, :, :2] # (vec_size, nfeet, 2)
         new_inst_state[self.STATE_FEET] = {self.FEET.FEET_VEL_X:     feet_linvel_xy[:, :, 0].expand(self.num_envs, -1),
                                            self.FEET.FEET_VEL_Y:     feet_linvel_xy[:, :, 1].expand(self.num_envs, -1),
                                            self.FEET.FEET_ON_GROUND: feet_touching_ground.to(self._obs_dtype).expand(self.num_envs, -1)}
@@ -2474,22 +2483,23 @@ class GraspVecEnv(RobotVecEnv):
         record_time("GraspVecEnv.compute_rewards: body posture rewards: yaw velocity")
 
         # ---- Feet Slip ----
-        # Penalize feet sliding while in contact with the ground (same as LocomotionVecEnv's slip reward):
-        # only the horizontal velocity counts, and only for feet that are touching the ground.
+        # Penalize feet sliding while in contact with the ground: only the horizontal velocity counts, and only
+        # for feet that are touching the ground. As LocomotionVecEnv's slip reward, but with a presquash factor:
+        # here the feet creep at a few cm/s, which would cost nearly nothing without it.
         feet_state = state[self.STATE_FEET][:,0] # vec_size*history*fields*nfeet -> vec_size*fields*nfeet
         feet_linvels_xy = th.stack([feet_state[:,self.FEET.FEET_VEL_X],
                                     feet_state[:,self.FEET.FEET_VEL_Y]], dim=1) # vec_size*2*nfeet
         feet_speeds = th.linalg.norm(feet_linvels_xy, dim=1) # vec_size*2*nfeet -> vec_size*nfeet
         feet_on_ground = feet_state[:,self.FEET.FEET_ON_GROUND] # vec_size*nfeet
         feet_sliding_speed = feet_speeds*feet_on_ground
-        reward_feet_linvel = joint_penalty_reward(feet_sliding_speed, max_rew=1, exponent=2)
-        # reward_feet_linvel = th.zeros_like(reward_yaw_vel_track)
+        reward_feet_slip = joint_penalty_reward(feet_sliding_speed, max_rew=1, exponent=2, presquash_factor=100)
+        # reward_feet_slip = th.zeros_like(reward_yaw_vel_track)
         record_time("GraspVecEnv.compute_rewards: body posture rewards: feet sliding")
 
 
         if not self._link_velocities_from_adapter:
             # The feet velocities are zero here, which would score as feet that never slide
-            reward_feet_linvel = th.zeros_like(reward_feet_linvel)
+            reward_feet_slip = th.zeros_like(reward_feet_slip)
         if not self._object_pose_from_adapter:
             # Every one of these is a function of the object pose, which is OBJECT_POSE_PLACEHOLDER
             # here: zero is honest, a plausible-looking number is not.
@@ -2536,7 +2546,7 @@ class GraspVecEnv(RobotVecEnv):
             pitchnroll = reward_pitchnroll,
             velocity_tracking = reward_velocity_tracking,
             yaw_vel_track = reward_yaw_vel_track,
-            feet_linvel = reward_feet_linvel,
+            feet_slip = reward_feet_slip,
             gripper_close = reward_gripper_close,
             gripper_grasp = reward_gripper_grasp,
             manipulator_ground_contact = reward_manipulator_ground_contact,

@@ -208,6 +208,9 @@ def grasp_builder_and_args(args : dict[str,Any]):
     # Must be the policy's privileged_object_pos_in_goal_frame in solve_grasp_env.py; False for policies trained without it
     # (up to 20261227-133206)
     privileged_object_pos_in_goal_frame = False
+    # Must be the policy's privileged_feet_state in solve_grasp_env.py; False for policies trained without it
+    # (up to 20261228-160002)
+    privileged_feet_state = False
     mode = args["mode"].lower()
     realworld = mode == "xbot-zmq"
     xbot_mujoco = mode == "xbot-mujoco"
@@ -256,7 +259,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "reward_pitchnroll_weight" :            1.0,
         "reward_velocity_tracking_weight" :     0.0,
         "reward_yaw_vel_track_weight" :         0.0,
-        "reward_feet_linvel_weight" :           0.0,
+        "reward_feet_slip_weight" :             0.0,
         "neutral_body_height" : 0.45,
         "reward_safety_weight" : 0.0,
         "target_object_link" : ("cube","cube"),
@@ -265,6 +268,7 @@ def grasp_builder_and_args(args : dict[str,Any]):
         "observe_object_position" : not obs_cam and args["obs_object_position_only"],
         "object_position_history_length" : object_position_history_length,
         "privileged_object_pos_in_goal_frame" : privileged_object_pos_in_goal_frame,
+        "privileged_feet_state" : privileged_feet_state,
         "observe_initial_object_pose" : False,
         # On the robot the object pose is not known: without the camera the policy observes the placeholder
         "allow_object_pose_placeholder" : not obs_cam,
